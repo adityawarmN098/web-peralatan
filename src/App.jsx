@@ -4,23 +4,39 @@ import BorrowForm from './components/UserPortal/BorrowForm';
 import BorrowSuccessModal from './components/UserPortal/BorrowSuccessModal';
 import AdminDashboard from './components/AdminPortal/AdminDashboard';
 import AdminLogin from './components/AdminPortal/AdminLogin';
-import { INITIAL_EQUIPMENT, INITIAL_LOANS, INITIAL_MAINTENANCE } from './data/mockData';
 import { Package, Shield, UserCheck, Sparkles, CheckCircle, Info, LogOut, BellRing, RefreshCw, Wifi, WifiOff, Loader2 } from 'lucide-react';
+import { getMaintenanceStatusCategory, MAINTENANCE_STATUS } from './utils/maintenanceHelper';
+import {
+  getEquipmentImageUrl,
+  getEquipmentConditionInfo,
+  saveEquipmentImageToStorage,
+  saveEquipmentConditionToStorage,
+  saveLoanReturnConditionToStorage,
+  getStoredLoanReturnConditions,
+  saveReturnedLoanStatusToStorage,
+  getStoredReturnedLoans
+} from './utils/equipmentHelper';
+import { INITIAL_USERS, INITIAL_INSTRUCTORS } from './data/mockData';
 
-// === URL APPS SCRIPT TERBARU ANDA ===
-const SPREADSHEET_URL = "https://script.google.com/macros/s/AKfycbx9djqCIMDyG68WTzankoFmcWRn5pdnpMvUSQ8MP2-On1-WXRDzc_s127DJOMmYjju0TA/exec";
 
-// Fungsi API pengganti yang langsung menggunakan SPREADSHEET_URL di atas
+// === URL APPS SCRIPT WEB APP TERBARU ===
+const SPREADSHEET_URL = "https://script.google.com/macros/s/AKfycby4m9M48Nv0mvjVpwl0S-4LWyRiB8LZ1f-giu_WnHMfE2D_LyFNEi-v46FpuGuKAXe81g/exec";
+
+// Fungsi API untuk mengambil semua data dari Google Sheets
 async function fetchAllDataFromApi() {
   const response = await fetch(`${SPREADSHEET_URL}?action=getAll`);
   const data = await response.json();
   return data;
 }
 
+// Helper untuk mengirim POST request ke Apps Script
 async function apiCallHelper(action, payload) {
   const response = await fetch(SPREADSHEET_URL, {
     method: 'POST',
     redirect: 'follow',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8',
+    },
     body: JSON.stringify({ action, ...payload }),
   });
   return await response.json();
@@ -69,9 +85,14 @@ class ErrorBoundary extends React.Component {
 
 export default function App() {
   const [activePortal, setActivePortal] = useState('user'); // 'user' or 'admin'
-  const [equipmentList, setEquipmentList] = useState(INITIAL_EQUIPMENT);
-  const [loans, setLoans] = useState(INITIAL_LOANS);
-  const [maintenanceList, setMaintenanceList] = useState(INITIAL_MAINTENANCE);
+  const [equipmentList, setEquipmentList] = useState([]);
+  const [loans, setLoans] = useState([]);
+  const [maintenanceList, setMaintenanceList] = useState([]);
+  
+  // === Master Data User & Instruktur dari Sheets ===
+  const [masterUsers, setMasterUsers] = useState(INITIAL_USERS);
+  const [masterInstructors, setMasterInstructors] = useState(INITIAL_INSTRUCTORS);
+
   const [successModalData, setSuccessModalData] = useState(null);
 
   // === Status Koneksi Spreadsheet ===
@@ -103,31 +124,135 @@ export default function App() {
     setSyncError(null);
     try {
       const data = await fetchAllDataFromApi();
-      const rawEqList = data.equipment && data.equipment.length > 0 ? data.equipment : INITIAL_EQUIPMENT;
+      const rawEqList = Array.isArray(data.equipment) ? data.equipment : [];
       
+      const fetchedUsers = Array.isArray(data.users) && data.users.length > 0 ? data.users : INITIAL_USERS;
+      const fetchedInstructors = Array.isArray(data.instructors) && data.instructors.length > 0 ? data.instructors : INITIAL_INSTRUCTORS;
+      setMasterUsers(fetchedUsers);
+      setMasterInstructors(fetchedInstructors);
+      
+      // Pembersihan otomatis cache kondisi peralatan stale agar tidak semua barang ikut menjadi "Rusak Ringan"
+      try {
+        if (!localStorage.getItem('silentara_conds_v8_clean')) {
+          localStorage.removeItem('silentara_equipment_conditions');
+          localStorage.removeItem('silentara_returned_loans');
+          localStorage.setItem('silentara_conds_v8_clean', 'true');
+        }
+      } catch (e) {}
+
+      let cachedPhotos = {};
+      let cachedLoanConditions = getStoredLoanReturnConditions();
+      let storedReturnedLoans = getStoredReturnedLoans();
+      try {
+        cachedPhotos = JSON.parse(localStorage.getItem('silentara_loan_photos') || '{}');
+      } catch (e) {
+        cachedPhotos = {};
+      }
+
+      const rawLoans = Array.isArray(data.loans) ? data.loans : [];
+
+      // Hitung stok peralatan yang dikompensasi jika ada tiket berstatus Dikembalikan di lokal
+      // namun di Google Sheets masih 'Dipinjam' (misal karena jeda sinkronisasi)
+      const pendingReturnedQtyMap = {};
+      rawLoans.forEach((loan, idx) => {
+        const id = loan.id_peminjaman || loan.id_tiket || loan.id || `PJ-${idx}`;
+        const rawStat = String(loan.status || '').toLowerCase();
+        const isSheetDipinjam = !rawStat.includes('kembali') && !rawStat.includes('selesai');
+        if (storedReturnedLoans[id] && isSheetDipinjam) {
+          const eqId = loan.nomor_barang || loan.equipmentId || storedReturnedLoans[id].equipmentId;
+          const q = Number(loan.jumlah ?? loan.qty ?? storedReturnedLoans[id].qty ?? 1);
+          if (eqId) {
+            const norm = String(eqId).replace(/\s+/g, '').toLowerCase();
+            pendingReturnedQtyMap[norm] = (pendingReturnedQtyMap[norm] || 0) + q;
+          }
+        }
+      });
+
       const currentEqList = rawEqList.map((eq) => {
         const total = Number(eq.totalQty ?? eq.kuantitas_total ?? eq.qty ?? 1);
         const avail = Number(eq.availableQty ?? eq.kuantitas_tersedia ?? eq.qty ?? total);
+        const eqId = eq.id || eq.nomor_barang || '';
+        const eqIdNorm = String(eqId).replace(/\s+/g, '').toLowerCase();
+
+        const pendingCompensateQty = pendingReturnedQtyMap[eqIdNorm] || 0;
+        const adjustedAvail = Math.min(total, avail + pendingCompensateQty);
+
+        // Ambil data kondisi & foto yang tersimpan di localStorage
+        let storedCond = null;
+        let storedImg = null;
+        try {
+          const conds = JSON.parse(localStorage.getItem('silentara_equipment_conditions') || '{}');
+          if (conds[eqId]) storedCond = conds[eqId];
+          else if (eqIdNorm && conds[eqIdNorm]) storedCond = conds[eqIdNorm];
+          const imgs = JSON.parse(localStorage.getItem('silentara_equipment_images') || '{}');
+          if (imgs[eqId]) storedImg = imgs[eqId];
+          else if (eqIdNorm && imgs[eqIdNorm]) storedImg = imgs[eqIdNorm];
+        } catch (e) {}
+
+        // Hanya gunakan kondisi tersimpan jika diedit langsung secara manual oleh Admin di menu inventaris
+        // Default selalu 'Baik / Bagus'
+        const finalCondition = (storedCond?.isManualEdit ? storedCond.condition : '') || eq.condition || eq.kondisi_barang || 'Baik / Bagus';
+        const finalNotes = (storedCond?.isManualEdit ? storedCond.notes : '') || eq.conditionNotes || eq.catatan_kondisi || eq.description || '';
+        const finalImage = eq.imageUrl || eq.foto || eq.gambar || storedImg || '';
+
         return {
           ...eq,
-          id: eq.id || eq.nomor_barang || '',
+          id: eqId,
+          nomor_barang: eqId,
           name: eq.name || eq.nama_barang || '',
+          nama_barang: eq.name || eq.nama_barang || '',
           category: eq.category || eq.kategori || 'Umum',
+          kategori: eq.category || eq.kategori || 'Umum',
           totalQty: total,
-          availableQty: avail,
-          qty: avail,
-          status: eq.status || (avail === 0 ? 'Habis' : 'Tersedia'),
+          kuantitas_total: total,
+          availableQty: adjustedAvail,
+          kuantitas_tersedia: adjustedAvail,
+          qty: adjustedAvail,
+          status: eq.status || (adjustedAvail === 0 ? 'Habis' : 'Tersedia'),
+          condition: finalCondition,
+          kondisi_barang: finalCondition,
+          conditionNotes: finalNotes,
+          catatan_kondisi: finalNotes,
+          imageUrl: finalImage,
+          foto: finalImage
         };
       });
 
-      const cachedPhotos = JSON.parse(localStorage.getItem('silentara_loan_photos') || '{}');
+      // Pemulihan otomatis (backfill): jika ada tiket berstatus Dikembalikan yang belum tercatat kondisinya
+      // tapi storage peralatan sempat menyimpan kondisi rusak akibat bug sebelumnya, pindahkan ke tiket yang bersangkutan
+      try {
+        const storedEqConds = JSON.parse(localStorage.getItem('silentara_equipment_conditions') || '{}');
+        let hasMigrated = false;
+        rawLoans.forEach((l) => {
+          const lId = l.id_peminjaman || l.id_tiket || l.id;
+          const eqId = l.nomor_barang || l.equipmentId || '';
+          const isRet = l.status === 'Dikembalikan' || String(l.status).toLowerCase().includes('kembali') || !!storedReturnedLoans[lId];
+          if (isRet && eqId && storedEqConds[eqId] && !storedEqConds[eqId].isManualEdit && !cachedLoanConditions[lId]) {
+            const cond = storedEqConds[eqId].condition;
+            if (cond && cond !== 'Baik / Bagus') {
+              cachedLoanConditions[lId] = {
+                condition: cond,
+                kondisi_barang: cond,
+                returnNotes: storedEqConds[eqId].notes || '',
+                catatan_pengembalian: storedEqConds[eqId].notes || '',
+              };
+              delete storedEqConds[eqId];
+              hasMigrated = true;
+            }
+          }
+        });
+        if (hasMigrated) {
+          localStorage.setItem('silentara_equipment_conditions', JSON.stringify(storedEqConds));
+          localStorage.setItem('silentara_loan_return_conditions', JSON.stringify(cachedLoanConditions));
+        }
+      } catch (e) {}
       
-      const enrichedLoans = (data.loans && data.loans.length > 0 ? data.loans : INITIAL_LOANS).map((loan) => {
-        const id = loan.id || loan.id_tiket || '';
+      const enrichedLoans = rawLoans.map((loan, idx) => {
+        const id = loan.id_peminjaman || loan.id_tiket || loan.id || `PJ-${idx}`;
         const photo = loan.photoUrl || loan.link_foto_drive || cachedPhotos[id] || '';
-        const rawEquip = String(loan.equipmentName || loan.nama_barang || loan.peralatan_dipinjam || '');
+        const rawEquip = String(loan.peralatan_dipinjam || loan.nama_barang || loan.equipmentName || '');
 
-        let parsedQty = Number(loan.qty || loan.jumlah || 0);
+        let parsedQty = Number(loan.jumlah ?? loan.qty ?? 0);
         let cleanEquipName = rawEquip;
 
         const matchQty = rawEquip.match(/\((\d+)\s*Unit\)/i);
@@ -137,26 +262,70 @@ export default function App() {
         }
         if (!parsedQty) parsedQty = 1;
 
-        let eqId = loan.equipmentId || loan.nomor_barang || '';
+        let eqId = loan.nomor_barang || loan.equipmentId || '';
         if (!eqId && cleanEquipName) {
           const found = currentEqList.find(
-            (e) => e.name?.trim().toLowerCase() === cleanEquipName.trim().toLowerCase()
+            (e) => (e.name && e.name.trim().toLowerCase() === cleanEquipName.trim().toLowerCase())
           );
           if (found) eqId = found.id;
         }
 
+        const waVal = loan.no_whatsapp || loan.whatsapp || loan.email_aktif || loan.email || '';
+        const borrower = loan.nama_lengkap || loan.borrowerName || '';
+        const notes = loan.catatan || loan.borrowNotes || loan.keterangan || loan.catatan_peminjaman || '';
+
+        const cachedCond = cachedLoanConditions[id] || {};
+        const localReturned = storedReturnedLoans[id];
+        const rawStat = String(loan.status || '').toLowerCase();
+        const isSheetReturned = rawStat.includes('kembali') || rawStat.includes('selesai');
+        
+        // Prioritaskan status real dari Spreadsheet:
+        // Jika di Spreadsheet berstatus 'Dipinjam', jangan dipaksa 'Dikembalikan' oleh cache lokal lama
+        // sehingga tombol 'Konfirmasi Kembali' tetap bisa diklik oleh Admin!
+        const isRecentlyReturned = localReturned && (Date.now() - new Date(localReturned.returnedAt || 0).getTime() < 15000);
+        const isReturned = isSheetReturned || Boolean(isRecentlyReturned);
+
+        const finalStatus = isReturned ? 'Dikembalikan' : (loan.status || 'Dipinjam');
+        const finalCondition = loan.kondisi_barang || loan.condition || localReturned?.condition || cachedCond.condition || 'Baik / Bagus';
+        const finalReturnNotes = loan.catatan_pengembalian || loan.returnNotes || localReturned?.returnNotes || cachedCond.returnNotes || '';
+
         return {
           ...loan,
           id: id,
+          id_peminjaman: id,
+          id_tiket: id,
+          borrowerName: borrower,
+          nama_lengkap: borrower,
+          whatsapp: waVal,
+          no_whatsapp: waVal,
+          email: waVal,
+          kejuruan: loan.kejuruan || '',
           equipmentId: eqId,
-          equipmentName: rawEquip,
-          cleanEquipmentName: cleanEquipName,
+          nomor_barang: eqId,
+          equipmentName: cleanEquipName || rawEquip,
+          nama_barang: cleanEquipName || rawEquip,
+          peralatan_dipinjam: rawEquip || `${cleanEquipName} (${parsedQty} Unit)`,
           qty: parsedQty,
+          jumlah: parsedQty,
+          borrowDate: loan.tgl_pinjam || loan.tanggal_peminjaman || loan.borrowDate || '',
+          tanggal_peminjaman: loan.tgl_pinjam || loan.tanggal_peminjaman || loan.borrowDate || '',
+          returnDate: localReturned?.actualReturnDate || loan.tgl_kembali || loan.tanggal_pengembalian || loan.returnDate || '',
+          tanggal_pengembalian: localReturned?.actualReturnDate || loan.tgl_kembali || loan.tanggal_pengembalian || loan.returnDate || '',
+          status: finalStatus,
+          catatan: notes,
+          borrowNotes: notes,
+          keterangan: notes,
+          catatan_peminjaman: notes,
           photoUrl: photo,
+          condition: finalCondition,
+          kondisi_barang: finalCondition,
+          returnNotes: finalReturnNotes,
+          catatan_pengembalian: finalReturnNotes,
         };
       });
 
-      const enrichedMaintenance = (data.maintenance && data.maintenance.length > 0 ? data.maintenance : INITIAL_MAINTENANCE).map((m) => {
+      const rawMaintenance = Array.isArray(data.maintenance) ? data.maintenance : [];
+      const enrichedMaintenance = rawMaintenance.map((m) => {
         return {
           ...m,
           id: m.id || m.id_pemeliharaan || '',
@@ -168,7 +337,7 @@ export default function App() {
           notes: m.notes || m.catatan_kerusakan || m.issue || '',
           technician: m.technician || m.teknisi || '',
           cost: Number(m.cost || m.biaya || 0),
-          status: m.status || 'Sedang Berjalan'
+          status: getMaintenanceStatusCategory(m.status)
         };
       });
 
@@ -178,7 +347,7 @@ export default function App() {
       setIsOnline(true);
       setSyncError(null);
     } catch (err) {
-      console.warn('⚠️ Gagal mengambil data dari Spreadsheet, menggunakan data fallback:', err.message);
+      console.warn('⚠️ Gagal mengambil data dari Spreadsheet:', err.message);
       setIsOnline(false);
       setSyncError(err.message);
     } finally {
@@ -186,16 +355,13 @@ export default function App() {
     }
   }, []);
 
-  // Load data saat pertama kali mount + Auto Refresh berkala & saat tab aktif
   useEffect(() => {
     loadDataFromSpreadsheet();
 
-    // Auto-refresh data dari spreadsheet setiap 20 detik agar data dari HP otomatis muncul di laptop/admin
     const intervalId = setInterval(() => {
       loadDataFromSpreadsheet();
     }, 20000);
 
-    // Refresh otomatis saat pengguna membuka kembali tab browser
     const handleFocus = () => {
       loadDataFromSpreadsheet();
     };
@@ -207,7 +373,37 @@ export default function App() {
     };
   }, [loadDataFromSpreadsheet]);
 
-  // Handle Admin Login
+  // Auto-Logout Otomatis Demi Keamanan (Jika 20 menit tidak ada interaksi di komputer lab)
+  useEffect(() => {
+    if (!isAdminLoggedIn) return;
+
+    let timeoutId;
+    const INACTIVITY_TIMEOUT = 20 * 60 * 1000; // 20 menit
+
+    const handleUserActivity = () => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        handleAdminLogout();
+        showToast(
+          'Sesi Admin Berakhir',
+          'Akun otomatis keluar demi keamanan karena tidak ada aktivitas selama 20 menit.',
+          'info'
+        );
+      }, INACTIVITY_TIMEOUT);
+    };
+
+    const trackedEvents = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'];
+    trackedEvents.forEach((evt) => window.addEventListener(evt, handleUserActivity, { passive: true }));
+
+    // Start timer on mount
+    handleUserActivity();
+
+    return () => {
+      clearTimeout(timeoutId);
+      trackedEvents.forEach((evt) => window.removeEventListener(evt, handleUserActivity));
+    };
+  }, [isAdminLoggedIn]);
+
   const handleAdminLogin = (profile) => {
     setIsAdminLoggedIn(true);
     setAdminUser(profile);
@@ -215,13 +411,12 @@ export default function App() {
     localStorage.setItem('silentara_admin_user', JSON.stringify(profile));
 
     showToast(
-      'Notifikasi Keamanan Terkirim ke Gmail HP',
-      `Pemberitahuan aktivitas masuk dikirim ke ${profile.email} (${new Date().toLocaleTimeString('id-ID')})`,
-      'info'
+      'Login Petugas Berhasil ✅',
+      `Selamat bertugas, ${profile.fullName} (${profile.role || 'Petugas Resmi BBPVP'})`,
+      'success'
     );
   };
 
-  // Handle Admin Logout
   const handleAdminLogout = () => {
     setIsAdminLoggedIn(false);
     setAdminUser(null);
@@ -230,9 +425,8 @@ export default function App() {
     setActivePortal('user');
   };
 
-  // 1. Submit Peminjaman dari User Form (Diperbarui dengan deteksi key multi-variasi agar stok langsung berkurang)
+  // 1. Submit Peminjaman dari User Form
   const handleBorrowSubmit = async (newLoan) => {
-    // Simpan foto ke cache lokal agar tidak pernah hilang saat refresh
     if (newLoan.photoUrl && newLoan.id) {
       try {
         const currentPhotos = JSON.parse(localStorage.getItem('silentara_loan_photos') || '{}');
@@ -243,37 +437,19 @@ export default function App() {
       }
     }
 
-    // Tambahkan ke daftar loans
     setLoans((prev) => [newLoan, ...prev]);
     
-    // Perbarui stok peralatan secara lokal
     setEquipmentList((prev) =>
       prev.map((eq) => {
-        // Cocokkan berbagai variasi properti ID yang mungkin dipakai item
         if (eq.id === newLoan.equipmentId || eq.equipmentId === newLoan.equipmentId) {
           const borrowQty = parseInt(newLoan.qty) || 1;
-          
-          // Deteksi semua kemungkinan nama properti stok yang ada di data Anda
-          const currentStock = Number(
-            eq.availableQty ?? 
-            eq.available ?? 
-            eq.kuantitas_tersedia ?? 
-            eq.stock ?? 
-            eq.stok ?? 
-            eq.jumlah ?? 
-            eq.qty ?? 
-            0
-          );
-          
+          const currentStock = Number(eq.availableQty ?? eq.kuantitas_tersedia ?? 0);
           const newAvailable = Math.max(0, currentStock - borrowQty);
 
           return {
             ...eq,
             availableQty: newAvailable,
-            available: newAvailable,
             kuantitas_tersedia: newAvailable,
-            stock: newAvailable,
-            stok: newAvailable,
             status: newAvailable === 0 ? 'Habis' : eq.status,
           };
         }
@@ -281,10 +457,8 @@ export default function App() {
       })
     );
 
-    // Tampilkan modal sukses
     setSuccessModalData(newLoan);
 
-    // Kirim sinkronisasi ke Google Apps Script di latar belakang (Spreadsheet, Drive & Notifikasi Gmail)
     try {
       const payload = {
         action: 'addLoan',
@@ -310,6 +484,10 @@ export default function App() {
         tgl_kembali: newLoan.returnDate,
         tanggal_pengembalian: newLoan.returnDate,
         returnDate: newLoan.returnDate,
+        catatan: newLoan.catatan || newLoan.borrowNotes || '',
+        borrowNotes: newLoan.borrowNotes || newLoan.catatan || '',
+        keterangan: newLoan.catatan || newLoan.borrowNotes || '',
+        catatan_peminjaman: newLoan.catatan || newLoan.borrowNotes || '',
         foto_wajah: newLoan.photoUrl || '',
         photoUrl: newLoan.photoUrl || '',
         status: 'Dipinjam',
@@ -321,6 +499,8 @@ export default function App() {
       } else if (result && result.success) {
         showToast('Tersimpan di Sheets ✅', 'Data peminjaman berhasil disimpan', 'success');
       }
+      
+      loadDataFromSpreadsheet();
     } catch (err) {
       console.warn('Gagal sync ke Google Apps Script:', err);
     }
@@ -329,16 +509,71 @@ export default function App() {
   // 2. Tambah Peralatan Baru oleh Admin
   const handleAddEquipment = async (newEquipment) => {
     setIsSaving(true);
-    try {
-      setEquipmentList((prev) => [newEquipment, ...prev]);
+    
+    const eqId = newEquipment.id || newEquipment.nomor_barang || ('EQ-' + Math.floor(100 + Math.random() * 900));
+    const initialCondition = newEquipment.condition || newEquipment.kondisi_barang || 'Baik / Bagus';
+    const initialNotes = newEquipment.conditionNotes || newEquipment.catatan_kondisi || newEquipment.note || newEquipment.description || '';
+    const initialImage = newEquipment.imageUrl || newEquipment.foto || '';
 
-      if (isOnline) {
-        await apiCallHelper('addEquipment', newEquipment);
-        showToast('Berhasil ✅', `Peralatan "${newEquipment.name}" berhasil disimpan ke Google Sheets`, 'success');
+    saveEquipmentConditionToStorage(eqId, initialCondition, initialNotes);
+    if (initialImage) {
+      saveEquipmentImageToStorage(eqId, initialImage);
+    }
+
+    const formattedEquipment = {
+      id: eqId,
+      nomor_barang: eqId,
+      name: newEquipment.name || newEquipment.nama_barang || '',
+      nama_barang: newEquipment.name || newEquipment.nama_barang || '',
+      category: newEquipment.category || newEquipment.kategori || 'Umum',
+      kategori: newEquipment.category || newEquipment.kategori || 'Umum',
+      totalQty: Number(newEquipment.totalQty || newEquipment.kuantitas_total || 1),
+      kuantitas_total: Number(newEquipment.totalQty || newEquipment.kuantitas_total || 1),
+      availableQty: Number(newEquipment.availableQty || newEquipment.kuantitas_tersedia || newEquipment.totalQty || newEquipment.kuantitas_total || 1),
+      kuantitas_tersedia: Number(newEquipment.availableQty || newEquipment.kuantitas_tersedia || newEquipment.totalQty || newEquipment.kuantitas_total || 1),
+      status: newEquipment.status || 'Tersedia',
+      location: newEquipment.location || newEquipment.lokasi || '',
+      lokasi: newEquipment.location || newEquipment.lokasi || '',
+      description: newEquipment.description || newEquipment.deskripsi || newEquipment.note || '',
+      deskripsi: newEquipment.description || newEquipment.deskripsi || newEquipment.note || '',
+      condition: initialCondition,
+      kondisi_barang: initialCondition,
+      conditionNotes: initialNotes,
+      catatan_kondisi: initialNotes,
+      imageUrl: initialImage,
+      foto: initialImage,
+    };
+
+    setEquipmentList((prev) => [formattedEquipment, ...prev]);
+
+    try {
+      const payload = {
+        action: 'addEquipment',
+        nomor_barang: formattedEquipment.id,
+        nama_barang: formattedEquipment.name,
+        kategori: formattedEquipment.category,
+        kuantitas_total: formattedEquipment.totalQty,
+        kuantitas_tersedia: formattedEquipment.availableQty,
+        status: formattedEquipment.status,
+        lokasi: formattedEquipment.location,
+        deskripsi: formattedEquipment.description,
+        deskrisi: formattedEquipment.description,
+        kondisi_barang: formattedEquipment.condition,
+        imageUrl: formattedEquipment.imageUrl,
+        foto: formattedEquipment.imageUrl
+      };
+
+      const res = await apiCallHelper('addEquipment', payload);
+      if (res && res.success) {
+        showToast('Berhasil ✅', `Peralatan "${formattedEquipment.name}" berhasil disimpan ke Google Sheets`, 'success');
+      } else {
+        showToast('Info', 'Peralatan ditambahkan ke tampilan web', 'info');
       }
+      
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal menambah peralatan:', err);
-      showToast('Peringatan', 'Tersimpan lokal, gagal sync: ' + err.message, 'warning');
+      showToast('Peringatan', 'Tersimpan lokal, gagal sync ke Spreadsheet: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
@@ -347,18 +582,61 @@ export default function App() {
   // 3. Update Peralatan oleh Admin
   const handleUpdateEquipment = async (updatedEquipment) => {
     setIsSaving(true);
+    const eqId = updatedEquipment.id || updatedEquipment.nomor_barang;
+    const updateCond = updatedEquipment.condition || updatedEquipment.kondisi_barang || 'Baik / Bagus';
+    const updateNotes = updatedEquipment.conditionNotes || updatedEquipment.catatan_kondisi || '';
+    const updateImage = updatedEquipment.imageUrl || updatedEquipment.foto || '';
+
+    saveEquipmentConditionToStorage(eqId, updateCond, updateNotes, true);
+    if (updateImage) {
+      saveEquipmentImageToStorage(eqId, updateImage);
+    }
+
+    // Jika Admin menyetel kondisi menjadi "Baik / Bagus" (alat sudah selesai dibenarkan secara nyata)
+    if (updateCond === 'Baik / Bagus') {
+      const eqIdNorm = String(eqId || '').replace(/\s+/g, '').toLowerCase();
+      // Perbarui status tiket peminjaman yang sempat tercatat rusak untuk alat ini agar tidak lagi dihitung rusak
+      setLoans((prev) =>
+        prev.map((l) => {
+          const lEqId = String(l.equipmentId || l.nomor_barang || '').replace(/\s+/g, '').toLowerCase();
+          if (lEqId === eqIdNorm && (l.status === 'Dikembalikan' || String(l.status).toLowerCase().includes('kembali'))) {
+            return {
+              ...l,
+              condition: 'Baik / Bagus',
+              kondisi_barang: 'Baik / Bagus'
+            };
+          }
+          return l;
+        })
+      );
+    }
+
     try {
       setEquipmentList((prev) =>
-        prev.map((eq) => (eq.id === updatedEquipment.id ? updatedEquipment : eq))
+        prev.map((eq) => (eq.id === updatedEquipment.id ? { ...eq, ...updatedEquipment, condition: updateCond, kondisi_barang: updateCond, imageUrl: updateImage, foto: updateImage, conditionNotes: updateNotes } : eq))
       );
 
-      if (isOnline) {
-        await apiCallHelper('updateEquipment', updatedEquipment);
-        showToast('Berhasil ✅', 'Data peralatan berhasil diperbarui di Spreadsheet', 'success');
-      }
+      const payload = {
+        action: 'updateEquipment',
+        nomor_barang: updatedEquipment.id || updatedEquipment.nomor_barang,
+        nama_barang: updatedEquipment.name || updatedEquipment.nama_barang,
+        kategori: updatedEquipment.category || updatedEquipment.kategori,
+        kuantitas_total: Number(updatedEquipment.totalQty || updatedEquipment.kuantitas_total),
+        kuantitas_tersedia: Number(updatedEquipment.availableQty || updatedEquipment.kuantitas_tersedia),
+        status: updatedEquipment.status,
+        lokasi: updatedEquipment.location || updatedEquipment.lokasi,
+        deskripsi: updatedEquipment.description || updatedEquipment.deskripsi,
+        kondisi_barang: updateCond,
+        imageUrl: updateImage,
+        foto: updateImage
+      };
+
+      await apiCallHelper('updateEquipment', payload);
+      showToast('Berhasil ✅', 'Data peralatan berhasil diperbarui di Spreadsheet', 'success');
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal update peralatan:', err);
-      showToast('Peringatan', 'Tersimpan lokal, gagal sync: ' + err.message, 'warning');
+      showToast('Peringatan', 'Gagal sync: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
@@ -370,75 +648,115 @@ export default function App() {
     try {
       setEquipmentList((prev) => prev.filter((eq) => eq.id !== equipmentId));
 
-      if (isOnline) {
-        await apiCallHelper('deleteEquipment', { id: equipmentId, nomor_barang: equipmentId });
-        showToast('Berhasil ✅', 'Peralatan berhasil dihapus dari Spreadsheet', 'success');
-      }
+      await apiCallHelper('deleteEquipment', { action: 'deleteEquipment', id: equipmentId, nomor_barang: equipmentId });
+      showToast('Berhasil ✅', 'Peralatan berhasil dihapus dari Spreadsheet', 'success');
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal menghapus peralatan:', err);
-      showToast('Peringatan', 'Terhapus lokal, gagal sync ke Spreadsheet: ' + err.message, 'warning');
+      showToast('Peringatan', 'Gagal sync ke Spreadsheet: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
   };
 
-  // 4. Konfirmasi Pengembalian Barang oleh Admin
-  const handleReturnEquipment = async (loanId, equipmentId, qty) => {
+  // 4. Konfirmasi Pengembalian Barang oleh Admin (DIPERBAIKI AGAR KONDISI ALAT TERSIMPAN)
+  const handleReturnEquipment = async (loanId, equipmentId, qty, returnDetails = {}) => {
     setIsSaving(true);
     try {
+      const targetLoan = loans.find(
+        (l) => l.id === loanId || l.id_peminjaman === loanId || l.id_tiket === loanId
+      );
+      const actualLoanId = targetLoan?.id || targetLoan?.id_peminjaman || targetLoan?.id_tiket || loanId;
+      const actualEqId = targetLoan?.equipmentId || targetLoan?.nomor_barang || equipmentId;
+      const actualQty = Number(qty || targetLoan?.qty || targetLoan?.jumlah || 1);
+      const borrowerName = targetLoan?.borrowerName || targetLoan?.nama_lengkap || '';
+      
+      const returnedCondition = returnDetails?.condition || returnDetails?.kondisi_barang || 'Baik / Bagus';
+      const returnedNotes = returnDetails?.returnNotes || returnDetails?.catatan_pengembalian || '';
+
+      // 1. Simpan kondisi & status pengembalian khusus pada tiket peminjaman ini di storage lokal
+      saveLoanReturnConditionToStorage(actualLoanId, returnedCondition, returnedNotes);
+      saveReturnedLoanStatusToStorage(actualLoanId, {
+        condition: returnedCondition,
+        returnNotes: returnedNotes,
+        qty: actualQty,
+        equipmentId: actualEqId,
+        actualReturnDate: new Date().toISOString().split('T')[0]
+      });
+
+      // Pengembalian tiket perseorangan dihitung independen per peminjam.
+      // Hapus stale override global agar kerusakan dari tiket-tiket lain yang masih aktif tidak tertimpa.
+      try {
+        const conds = JSON.parse(localStorage.getItem('silentara_equipment_conditions') || '{}');
+        if (conds[actualEqId]) delete conds[actualEqId];
+        const normId = String(actualEqId || '').replace(/\s+/g, '').toLowerCase();
+        if (conds[normId]) delete conds[normId];
+        localStorage.setItem('silentara_equipment_conditions', JSON.stringify(conds));
+      } catch (e) {}
+
+      // 2. Update state loans dengan kondisi pengembalian aktual
       setLoans((prev) =>
         prev.map((l) =>
-          l.id === loanId
+          (l.id === actualLoanId || l.id_peminjaman === actualLoanId || l.id_tiket === actualLoanId)
             ? {
                 ...l,
                 status: 'Dikembalikan',
                 actualReturnDate: new Date().toISOString().split('T')[0],
+                condition: returnedCondition,
+                kondisi_barang: returnedCondition,
+                returnNotes: returnedNotes,
+                catatan_pengembalian: returnedNotes,
               }
             : l
         )
       );
 
+      // 3. Update state equipmentList agar stok bertambah kembali sesuai jumlah yang dikembalikan
+      // dan jika kondisi dikembalikan 'Baik / Bagus', kondisi alat disetel pulih kembali
+      const targetEqIdNorm = String(actualEqId || '').replace(/\s+/g, '').toLowerCase();
       setEquipmentList((prev) =>
         prev.map((eq) => {
-          if (eq.id === equipmentId) {
-            const returnQty = parseInt(qty) || 1;
-            const currentStock = Number(eq.availableQty ?? eq.available ?? eq.kuantitas_tersedia ?? eq.stock ?? eq.stok ?? 0);
-            const totalLimit = Number(eq.totalQty ?? eq.total ?? currentStock + returnQty);
-            const newAvailable = Math.min(totalLimit, currentStock + returnQty);
-
+          const eqIdNorm = String(eq.id || eq.nomor_barang || '').replace(/\s+/g, '').toLowerCase();
+          const isMatch = (eq.id === actualEqId || eq.nomor_barang === actualEqId || (targetEqIdNorm && eqIdNorm && targetEqIdNorm === eqIdNorm));
+          if (isMatch) {
+            const currentStock = Number(eq.availableQty ?? eq.kuantitas_tersedia ?? 0);
+            const totalStock = Number(eq.totalQty ?? eq.kuantitas_total ?? (currentStock + actualQty));
+            const newAvail = Math.min(totalStock, currentStock + actualQty);
             return {
               ...eq,
-              availableQty: newAvailable,
-              available: newAvailable,
-              kuantitas_tersedia: newAvailable,
-              stock: newAvailable,
-              stok: newAvailable,
-              status: eq.status === 'Dalam Pemeliharaan' ? eq.status : 'Tersedia',
+              availableQty: newAvail,
+              kuantitas_tersedia: newAvail,
+              status: newAvail > 0 ? 'Tersedia' : eq.status,
+              ...(returnedCondition === 'Baik / Bagus' ? { condition: 'Baik / Bagus', kondisi_barang: 'Baik / Bagus' } : {})
             };
           }
           return eq;
         })
       );
 
-      const targetLoan = loans.find((l) => l.id === loanId);
+      await apiCallHelper('returnLoan', {
+        action: 'returnLoan',
+        id: actualLoanId,
+        id_peminjaman: actualLoanId,
+        id_tiket: actualLoanId,
+        loanId: actualLoanId,
+        borrowerName: borrowerName,
+        nama_lengkap: borrowerName,
+        equipmentId: actualEqId,
+        nomor_barang: actualEqId,
+        qty: actualQty,
+        jumlah: actualQty,
+        condition: returnedCondition,
+        kondisi_barang: returnedCondition,
+        returnNotes: returnedNotes,
+        catatan_pengembalian: returnedNotes,
+      });
 
-      if (isOnline) {
-        await apiCallHelper('returnLoan', {
-          id: loanId,
-          id_peminjaman: loanId,
-          id_tiket: loanId,
-          loanId: loanId,
-          borrowerName: targetLoan?.borrowerName || '',
-          equipmentId: equipmentId,
-          nomor_barang: equipmentId,
-          qty: qty,
-          jumlah: qty,
-        });
-        showToast('Berhasil ✅', 'Pengembalian dikonfirmasi dan tersimpan di Spreadsheet', 'success');
-      }
+      showToast('Berhasil ✅', 'Pengembalian dikonfirmasi dan kondisi alat diperbarui di database', 'success');
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal konfirmasi pengembalian:', err);
-      showToast('Peringatan', 'Tersimpan lokal, gagal sync: ' + err.message, 'warning');
+      showToast('Peringatan', 'Gagal sync: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
@@ -448,69 +766,44 @@ export default function App() {
   const handleAddMaintenance = async (newMaintenance) => {
     setIsSaving(true);
     const qty = Number(newMaintenance.qty || newMaintenance.jumlah || newMaintenance.jumlah_rusak || 1);
+    const statusVal = getMaintenanceStatusCategory(newMaintenance.status);
 
     try {
-      setMaintenanceList((prev) => [newMaintenance, ...prev]);
-      
-      // Kurangi stok kuantitas tersedia di inventaris lokal
-      setEquipmentList((prev) =>
-        prev.map((eq) => {
-          if (eq.id === newMaintenance.equipmentId || eq.equipmentId === newMaintenance.equipmentId) {
-            const currentStock = Number(
-              eq.availableQty ?? 
-              eq.available ?? 
-              eq.kuantitas_tersedia ?? 
-              eq.stock ?? 
-              eq.stok ?? 
-              eq.qty ?? 
-              0
-            );
-            const newAvailable = Math.max(0, currentStock - qty);
-            return {
-              ...eq,
-              availableQty: newAvailable,
-              available: newAvailable,
-              kuantitas_tersedia: newAvailable,
-              qty: newAvailable,
-              stock: newAvailable,
-              stok: newAvailable,
-              status: newAvailable === 0 ? 'Dalam Pemeliharaan' : eq.status,
-            };
-          }
-          return eq;
-        })
-      );
+      const formattedMaintenance = {
+        ...newMaintenance,
+        status: statusVal
+      };
+      setMaintenanceList((prev) => [formattedMaintenance, ...prev]);
 
-      if (isOnline) {
-        const payload = {
-          action: 'addMaintenance',
-          id: newMaintenance.id,
-          id_pemeliharaan: newMaintenance.id,
-          equipmentId: newMaintenance.equipmentId,
-          nomor_barang: newMaintenance.equipmentId,
-          equipmentName: newMaintenance.equipmentName,
-          nama_barang: newMaintenance.equipmentName,
-          qty: qty,
-          jumlah: qty,
-          jumlah_rusak: qty,
-          maintenanceDate: newMaintenance.maintenanceDate,
-          tgl_servis: newMaintenance.maintenanceDate,
-          type: newMaintenance.type,
-          jenis_perawatan: newMaintenance.type,
-          notes: newMaintenance.notes,
-          catatan_kerusakan: newMaintenance.notes,
-          technician: newMaintenance.technician,
-          teknisi: newMaintenance.technician,
-          cost: newMaintenance.cost,
-          biaya: newMaintenance.cost,
-          status: 'Sedang Berjalan'
-        };
-        await apiCallHelper('addMaintenance', payload);
-        showToast('Berhasil ✅', `Catatan pemeliharaan (${qty} unit) tersimpan di Spreadsheet`, 'success');
-      }
+      const payload = {
+        action: 'addMaintenance',
+        id: newMaintenance.id,
+        id_pemeliharaan: newMaintenance.id,
+        equipmentId: newMaintenance.equipmentId,
+        nomor_barang: newMaintenance.equipmentId,
+        equipmentName: newMaintenance.equipmentName,
+        nama_barang: newMaintenance.equipmentName,
+        qty: qty,
+        jumlah: qty,
+        jumlah_rusak: qty,
+        maintenanceDate: newMaintenance.maintenanceDate,
+        tgl_servis: newMaintenance.maintenanceDate,
+        type: newMaintenance.type,
+        jenis_perawatan: newMaintenance.type,
+        notes: newMaintenance.notes,
+        catatan_kerusakan: newMaintenance.notes,
+        technician: newMaintenance.technician,
+        teknisi: newMaintenance.technician,
+        cost: newMaintenance.cost,
+        biaya: newMaintenance.cost,
+        status: statusVal
+      };
+      await apiCallHelper('addMaintenance', payload);
+      showToast('Berhasil ✅', `Catatan pemeliharaan (${qty} unit) tersimpan di Spreadsheet [Status: ${statusVal}]`, 'success');
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal catat pemeliharaan:', err);
-      showToast('Peringatan', 'Tersimpan lokal, gagal sync: ' + err.message, 'warning');
+      showToast('Peringatan', 'Gagal sync: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
@@ -520,62 +813,83 @@ export default function App() {
   const handleCompleteMaintenance = async (maintenanceId, equipmentId, unitQty) => {
     setIsSaving(true);
     const targetMt = maintenanceList.find((m) => m.id === maintenanceId);
+    const targetEqId = equipmentId || targetMt?.equipmentId || targetMt?.nomor_barang || '';
     const qty = Number(unitQty || targetMt?.qty || targetMt?.jumlah || targetMt?.jumlah_rusak || 1);
 
     try {
       setMaintenanceList((prev) =>
         prev.map((m) =>
-          m.id === maintenanceId ? { ...m, status: 'Selesai' } : m
+          m.id === maintenanceId ? { ...m, status: MAINTENANCE_STATUS.SELESAI } : m
         )
       );
 
-      // Kembalikan stok kuantitas tersedia di inventaris lokal
       setEquipmentList((prev) =>
         prev.map((eq) => {
-          if (eq.id === equipmentId || eq.equipmentId === equipmentId) {
-            const currentStock = Number(
-              eq.availableQty ?? 
-              eq.available ?? 
-              eq.kuantitas_tersedia ?? 
-              eq.stock ?? 
-              eq.stok ?? 
-              eq.qty ?? 
-              0
-            );
-            const totalStock = Number(eq.totalQty ?? eq.kuantitas_total ?? currentStock + qty);
-            const newAvailable = Math.min(totalStock, currentStock + qty);
-
+          const match = String(eq.id || eq.nomor_barang || '') === String(targetEqId);
+          if (match) {
+            const currentAvail = Number(eq.availableQty ?? eq.kuantitas_tersedia ?? 0);
+            const total = Number(eq.totalQty ?? eq.kuantitas_total ?? currentAvail + qty);
+            const newAvail = Math.min(total, currentAvail + qty);
             return {
               ...eq,
-              availableQty: newAvailable,
-              available: newAvailable,
-              kuantitas_tersedia: newAvailable,
-              qty: newAvailable,
-              stock: newAvailable,
-              stok: newAvailable,
-              status: 'Tersedia',
+              availableQty: newAvail,
+              kuantitas_tersedia: newAvail
             };
           }
           return eq;
         })
       );
 
-      if (isOnline) {
-        await apiCallHelper('completeMaintenance', {
-          id: maintenanceId,
-          id_pemeliharaan: maintenanceId,
-          maintenanceId: maintenanceId,
-          equipmentId: equipmentId,
-          nomor_barang: equipmentId,
-          qty: qty,
-          jumlah: qty,
-          jumlah_rusak: qty,
-        });
-        showToast('Berhasil ✅', `Pemeliharaan selesai, ${qty} unit telah kembali siap digunakan`, 'success');
-      }
+      await apiCallHelper('completeMaintenance', {
+        action: 'completeMaintenance',
+        id: maintenanceId,
+        id_pemeliharaan: maintenanceId,
+        maintenanceId: maintenanceId,
+        equipmentId: targetEqId,
+        nomor_barang: targetEqId,
+        qty: qty,
+        jumlah: qty,
+        jumlah_rusak: qty,
+      });
+      showToast('Berhasil ✅', `Pemeliharaan selesai, ${qty} unit telah kembali siap digunakan`, 'success');
+      await loadDataFromSpreadsheet();
     } catch (err) {
       console.error('Gagal selesaikan pemeliharaan:', err);
-      showToast('Peringatan', 'Tersimpan lokal, gagal sync: ' + err.message, 'warning');
+      showToast('Peringatan', 'Gagal sync: ' + err.message, 'warning');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // 7. Update Status Pemeliharaan
+  const handleUpdateStatus = async (maintenanceId, newStatus) => {
+    if (newStatus === MAINTENANCE_STATUS.SELESAI) {
+      const targetMt = maintenanceList.find((m) => m.id === maintenanceId);
+      return handleCompleteMaintenance(maintenanceId, targetMt?.equipmentId, targetMt?.qty);
+    }
+
+    setIsSaving(true);
+    const targetCategory = getMaintenanceStatusCategory(newStatus);
+
+    try {
+      setMaintenanceList((prev) =>
+        prev.map((m) =>
+          m.id === maintenanceId ? { ...m, status: targetCategory } : m
+        )
+      );
+
+      await apiCallHelper('updateMaintenanceStatus', {
+        action: 'updateMaintenanceStatus',
+        id: maintenanceId,
+        id_pemeliharaan: maintenanceId,
+        status: targetCategory
+      });
+
+      showToast('Berhasil ✅', `Status pemeliharaan diperbarui menjadi "${targetCategory}" di Spreadsheet`, 'success');
+      await loadDataFromSpreadsheet();
+    } catch (err) {
+      console.error('Gagal update status pemeliharaan:', err);
+      showToast('Peringatan', 'Gagal sync: ' + err.message, 'warning');
     } finally {
       setIsSaving(false);
     }
@@ -673,7 +987,14 @@ export default function App() {
         <ErrorBoundary>
           {activePortal === 'user' ? (
             <div className="max-w-3xl mx-auto">
-              <BorrowForm equipmentList={equipmentList || []} onBorrowSubmit={handleBorrowSubmit} />
+              <BorrowForm 
+                equipmentList={equipmentList || []} 
+                loans={loans || []}
+                maintenanceList={maintenanceList || []}
+                masterUsers={masterUsers}               /* <-- Dikirim ke BorrowForm */
+                masterInstructors={masterInstructors}   /* <-- Dikirim ke BorrowForm */
+                onBorrowSubmit={handleBorrowSubmit} 
+              />
             </div>
           ) : !isAdminLoggedIn ? (
             <AdminLogin onLoginSuccess={handleAdminLogin} onBackToUserPortal={() => setActivePortal('user')} />
@@ -688,6 +1009,7 @@ export default function App() {
               onReturnEquipment={handleReturnEquipment}
               onAddMaintenance={handleAddMaintenance}
               onCompleteMaintenance={handleCompleteMaintenance}
+              onUpdateStatus={handleUpdateStatus}
               isOnline={isOnline}
               isLoading={isLoading}
               isSaving={isSaving}

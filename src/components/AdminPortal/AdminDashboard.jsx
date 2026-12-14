@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Package, UserCheck, Wrench, Database, Layers, CheckCircle2, Clock, AlertTriangle } from 'lucide-react';
+import { Package, UserCheck, Wrench, Database, Layers, CheckCircle2, Clock, AlertTriangle, FileText } from 'lucide-react';
 import EquipmentList from './EquipmentList';
 import LoanList from './LoanList';
 import MaintenanceManager from './MaintenanceManager';
 import SpreadsheetSyncInfo from './SpreadsheetSyncInfo';
+import NotaDinasModal from './NotaDinasModal';
+import { getMaintenanceStatusCategory } from '../../utils/maintenanceHelper';
 
 export default function AdminDashboard({
   equipmentList = [],
@@ -15,6 +17,7 @@ export default function AdminDashboard({
   onReturnEquipment,
   onAddMaintenance,
   onCompleteMaintenance,
+  onUpdateStatus,
   isOnline,
   isLoading,
   isSaving,
@@ -22,6 +25,7 @@ export default function AdminDashboard({
   onRefresh
 }) {
   const [activeTab, setActiveTab] = useState('inventory'); // inventory, loans, maintenance, sync
+  const [isNotaModalOpen, setIsNotaModalOpen] = useState(false);
 
   const safeEquipment = Array.isArray(equipmentList) ? equipmentList : [];
   const safeLoans = Array.isArray(loans) ? loans : [];
@@ -31,7 +35,7 @@ export default function AdminDashboard({
   const totalUnits = safeEquipment.reduce((acc, curr) => acc + (Number(curr?.totalQty ?? curr?.kuantitas_total ?? curr?.availableQty ?? curr?.qty ?? 0)), 0);
   const availableUnits = safeEquipment.reduce((acc, curr) => acc + (Number(curr?.availableQty ?? curr?.kuantitas_tersedia ?? curr?.qty ?? 0)), 0);
   const activeLoans = safeLoans.filter((l) => l && (l.status === 'Dipinjam' || l.status === 'Terlambat')).length;
-  const activeMaintenanceList = safeMaintenance.filter((m) => m && m.status === 'Sedang Berjalan');
+  const activeMaintenanceList = safeMaintenance.filter((m) => m && getMaintenanceStatusCategory(m.status) !== 'Selesai');
   const activeMaintenanceUnits = activeMaintenanceList.reduce((acc, curr) => acc + (Number(curr?.qty ?? curr?.jumlah ?? curr?.jumlah_rusak ?? 1)), 0);
 
   return (
@@ -122,67 +126,78 @@ export default function AdminDashboard({
 
       </div>
 
-      {/* Admin Tab Switcher */}
-      <div className="flex border-b border-slate-200 overflow-x-auto gap-2 pb-1">
-        <button
-          onClick={() => setActiveTab('inventory')}
-          className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
-            activeTab === 'inventory'
-              ? 'border-blue-600 text-blue-600'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <Package className="w-4 h-4" />
-          <span>Inventaris & Labeling</span>
-          <span className="bg-slate-100 text-slate-600 text-[10px] px-1.5 py-0.5 rounded-full">
-            {safeEquipment.length}
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('loans')}
-          className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
-            activeTab === 'loans'
-              ? 'border-blue-600 text-blue-600'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <UserCheck className="w-4 h-4" />
-          <span>Data Peminjaman & Pengembalian</span>
-          {activeLoans > 0 && (
-            <span className="bg-amber-100 text-amber-800 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
-              {activeLoans}
+      {/* Admin Tab Switcher & Action Button */}
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b border-slate-200 gap-3 pb-1">
+        <div className="flex overflow-x-auto gap-2 w-full sm:w-auto">
+          <button
+            onClick={() => setActiveTab('inventory')}
+            className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
+              activeTab === 'inventory'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Package className="w-4 h-4" />
+            <span>Inventaris & Labeling</span>
+            <span className="bg-slate-100 text-slate-600 text-[10px] px-1.5 py-0.5 rounded-full">
+              {safeEquipment.length}
             </span>
-          )}
-        </button>
+          </button>
 
-        <button
-          onClick={() => setActiveTab('maintenance')}
-          className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
-            activeTab === 'maintenance'
-              ? 'border-blue-600 text-blue-600'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <Wrench className="w-4 h-4" />
-          <span>Pemeliharaan Peralatan</span>
-          {activeMaintenanceUnits > 0 && (
-            <span className="bg-rose-100 text-rose-800 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
-              {activeMaintenanceUnits} Unit
-            </span>
-          )}
-        </button>
+          <button
+            onClick={() => setActiveTab('loans')}
+            className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
+              activeTab === 'loans'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <UserCheck className="w-4 h-4" />
+            <span>Data Peminjaman & Pengembalian</span>
+            {activeLoans > 0 && (
+              <span className="bg-amber-100 text-amber-800 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
+                {activeLoans}
+              </span>
+            )}
+          </button>
 
+          <button
+            onClick={() => setActiveTab('maintenance')}
+            className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
+              activeTab === 'maintenance'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Wrench className="w-4 h-4" />
+            <span>Pemeliharaan Peralatan</span>
+            {activeMaintenanceUnits > 0 && (
+              <span className="bg-rose-100 text-rose-800 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
+                {activeMaintenanceUnits} Unit
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => setActiveTab('sync')}
+            className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
+              activeTab === 'sync'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Database className="w-4 h-4" />
+            <span>Integrasi Spreadsheet & Drive</span>
+          </button>
+        </div>
+
+        {/* Tombol Generasi Nota Dinas */}
         <button
-          onClick={() => setActiveTab('sync')}
-          className={`flex items-center gap-2 py-3 px-4 font-bold text-xs sm:text-sm border-b-2 whitespace-nowrap transition ${
-            activeTab === 'sync'
-              ? 'border-blue-600 text-blue-600'
-              : 'border-transparent text-slate-500 hover:text-slate-800'
-          }`}
+          onClick={() => setIsNotaModalOpen(true)}
+          className="mb-2 sm:mb-0 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center gap-2 shadow-xs transition transform active:scale-95 shrink-0"
         >
-          <Database className="w-4 h-4" />
-          <span>Integrasi Spreadsheet & Drive</span>
+          <FileText className="w-4 h-4" />
+          <span>Buat Nota Dinas (.docx)</span>
         </button>
       </div>
 
@@ -191,6 +206,8 @@ export default function AdminDashboard({
         {activeTab === 'inventory' && (
           <EquipmentList
             equipmentList={safeEquipment}
+            loans={safeLoans}
+            maintenanceList={safeMaintenance}
             onAddEquipment={onAddEquipment}
             onUpdateEquipment={onUpdateEquipment}
             onDeleteEquipment={onDeleteEquipment}
@@ -210,6 +227,7 @@ export default function AdminDashboard({
             equipmentList={safeEquipment}
             onAddMaintenance={onAddMaintenance}
             onCompleteMaintenance={onCompleteMaintenance}
+            onUpdateStatus={onUpdateStatus}
           />
         )}
 
@@ -217,6 +235,13 @@ export default function AdminDashboard({
           <SpreadsheetSyncInfo />
         )}
       </div>
+
+      {/* Modal Popup Generator Nota Dinas */}
+      <NotaDinasModal
+        isOpen={isNotaModalOpen}
+        onClose={() => setIsNotaModalOpen(false)}
+        equipmentList={safeEquipment}
+      />
 
     </div>
   );

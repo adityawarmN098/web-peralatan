@@ -25,7 +25,7 @@ export default function Navbar({
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-black text-lg sm:text-xl tracking-tight text-slate-900">
-                  BBPVP BANDUNG
+                  KEJURUAN TIK
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full border border-blue-200/60">
                   <Database className="w-3 h-3" /> Sheets & Drive Sync

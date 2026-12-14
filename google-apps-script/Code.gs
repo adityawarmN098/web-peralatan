@@ -17,15 +17,47 @@
  * =========================================================================
  */
 
+// ID Google Sheets Database (BBPVP Bandung)
+const SPREADSHEET_ID = '1Cvf1lrlZzvqjKsazVs4PXcsK6AiKOL0EUNWCC6ngz68';
+
 // Konfigurasi Nama Sheet / Tab Database
 const SHEET_NAMES = {
   EQUIPMENT: 'PERALATAN',
   LOANS: 'PEMINJAMAN',
   MAINTENANCE: 'PEMELIHARAAN',
+  ADMIN: 'ADMIN_PETUGAS',
+  USERS: 'DATA_USER',
+  INSTRUCTORS: 'DATA_INSTRUKTUR',
 };
+
+// Keamanan Khusus Portal Admin (Maksimal 5 Petugas Resmi)
+const ADMIN_REGISTRATION_KEY = 'BBPVP-TIK-2026'; // Kode Otorisasi Petugas untuk registrasi
+const MAX_ADMIN_LIMIT = 5; // Batasan kuota petugas admin resmi
 
 // Nama Folder di Google Drive untuk menyimpan Foto Wajah Peminjam
 const DRIVE_FOLDER_NAME = 'Foto_Peminjam_Alat';
+
+// Helper: Mengambil Spreadsheet (Support Container-bound maupun Standalone)
+function getSpreadsheet() {
+  try {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  } catch (e) {
+    Logger.log('getActiveSpreadsheet gagal: ' + e.toString());
+  }
+  return SpreadsheetApp.openById(SPREADSHEET_ID);
+}
+
+// =========================================================================
+// FUNGSI UNTUK OTORISASI PERTAMA KALI (Klik 'Jalankan' pada fungsi ini)
+// =========================================================================
+function authorizeAndTest() {
+  const ss = getSpreadsheet();
+  const sheets = ss.getSheets().map(function(s) { return s.getName(); });
+  Logger.log('✅ BERHASIL TERHUBUNG KE DATABASE: ' + ss.getName());
+  Logger.log('Daftar Tab: ' + sheets.join(', '));
+  return 'Koneksi Berhasil: ' + ss.getName();
+}
 
 // Helper: Cari sheet tanpa sensitif huruf besar/kecil (misal pemeliharaan vs PEMELIHARAAN)
 function getSheetSafe(ss, sheetName) {
@@ -61,6 +93,11 @@ function doGet(e) {
     if (action === 'getAll') {
       const data = getAllData();
       return createJsonResponse({ success: true, ...data });
+    }
+
+    if (action === 'getAdmins') {
+      const result = handleGetAdmins();
+      return createJsonResponse(result);
     }
 
     if (action === 'ping' || action === 'test') {
@@ -133,9 +170,31 @@ function doPost(e) {
       return createJsonResponse(result);
     }
 
-    // H. Lupa Kata Sandi (Kirim Sandi Baru ke Email Admin)
+    // H. Update Status Pemeliharaan (Belum Dikirim -> Dikirim / Dalam Servis)
+    if (action === 'updateMaintenanceStatus') {
+      const result = handleUpdateMaintenanceStatus(payload);
+      return createJsonResponse(result);
+    }
+
+    // I. Lupa Kata Sandi (Kirim Sandi Baru ke Email Admin)
     if (action === 'forgotPassword') {
       const result = handleForgotPassword(payload);
+      return createJsonResponse(result);
+    }
+
+    // J. Autentikasi Admin & Proteksi Keamanan 5 Petugas
+    if (action === 'adminLogin') {
+      const result = handleAdminLogin(payload);
+      return createJsonResponse(result);
+    }
+
+    if (action === 'registerAdmin') {
+      const result = handleRegisterAdmin(payload);
+      return createJsonResponse(result);
+    }
+
+    if (action === 'getAdmins') {
+      const result = handleGetAdmins();
       return createJsonResponse(result);
     }
 
@@ -151,7 +210,7 @@ function doPost(e) {
 // =========================================================================
 
 function handleAddLoan(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   initSheetsIfNotExist(ss);
   
   const loanSheet = getSheetSafe(ss, SHEET_NAMES.LOANS);
@@ -168,6 +227,7 @@ function handleAddLoan(payload) {
   const qty = parseInt(payload.jumlah || payload.qty || 1);
   const borrowDate = payload.tanggal_peminjaman || payload.tgl_pinjam || payload.borrowDate || Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd');
   const returnDate = payload.tanggal_pengembalian || payload.tgl_kembali || payload.returnDate || '';
+  const notes = payload.catatan || payload.borrowNotes || payload.keterangan || payload.catatan_peminjaman || payload.catatan_kondisi || '';
   const photoData = payload.foto_wajah || payload.photoUrl || payload.link_foto_drive || '';
   const status = 'Dipinjam';
 
@@ -196,32 +256,91 @@ function handleAddLoan(payload) {
     drivePhotoUrl = photoData;
   }
 
-  // 2. Simpan Baris ke Tab Sheet PEMINJAMAN
-  // Sesuai urutan header di spreadsheet Anda:
-  // Kolom A: Timestamp
-  // Kolom B: ID Tiket
-  // Kolom C: Nama Lengkap
-  // Kolom D: Email
-  // Kolom E: Kejuruan
-  // Kolom F: Peralatan Dipinjam (misal: Komputer (10 Unit))
-  // Kolom G: Tgl Pinjam
-  // Kolom H: Tgl Kembali
-  // Kolom I: Status
-  // Kolom J: Link Foto Drive
-  // Kolom K: File ID Drive
-  loanSheet.appendRow([
-    timestamp,
-    idLoan,
-    borrowerName,
-    email,
-    kejuruan,
-    peralatanDipinjam,
-    borrowDate,
-    returnDate,
-    status,
-    drivePhotoUrl,
-    driveFileId
-  ]);
+  // 2. Simpan Baris ke Tab Sheet PEMINJAMAN (Dinamis sesuai urutan header kolom database Anda)
+  let headers = loanSheet.getLastRow() > 0 
+    ? loanSheet.getRange(1, 1, 1, Math.max(loanSheet.getLastColumn(), 1)).getValues()[0].map(function(h) { return String(h || '').trim().toLowerCase(); })
+    : [];
+
+  // Periksa apakah kolom 'catatan' sudah ada di header sheet
+  let hasNotesCol = false;
+  for (let c = 0; c < headers.length; c++) {
+    if (headers[c].includes('catatan') || headers[c].includes('keterangan') || headers[c].includes('note')) {
+      hasNotesCol = true;
+      break;
+    }
+  }
+
+  // Jika kolom catatan belum ada di spreadsheet, otomatis buat kolom 'catatan' di baris header
+  if (!hasNotesCol && loanSheet.getLastRow() > 0) {
+    const nextCol = loanSheet.getLastColumn() + 1;
+    loanSheet.getRange(1, nextCol).setValue('catatan');
+    loanSheet.getRange(1, nextCol).setFontWeight('bold');
+    headers = loanSheet.getRange(1, 1, 1, nextCol).getValues()[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  }
+
+  let rowToAppend = [];
+  if (headers.length > 0 && headers[0] !== '') {
+    for (let c = 0; c < headers.length; c++) {
+      const h = headers[c];
+      if (h === 'id_peminjaman' || h === 'id_tiket' || h === 'id' || h.includes('id_peminjaman')) {
+        rowToAppend.push(idLoan);
+      } else if (h === 'timestamp' || h.includes('time') || (h.includes('waktu') && !h.includes('kembali'))) {
+        rowToAppend.push(timestamp);
+      } else if (h.includes('nama_lengkap') || h.includes('peminjam') || (h.includes('nama') && !h.includes('barang') && !h.includes('peralatan'))) {
+        rowToAppend.push(borrowerName);
+      } else if (h.includes('whatsapp') || h.includes('email') || h.includes('kontak') || h.includes('telepon')) {
+        rowToAppend.push(email);
+      } else if (h.includes('kejuruan') || h.includes('jurusan')) {
+        rowToAppend.push(kejuruan);
+      } else if (h.includes('nomor_barang') || h === 'equipmentid' || h.includes('id_barang')) {
+        rowToAppend.push(equipmentId);
+      } else if (h.includes('nama_barang') || h.includes('peralatan') || h.includes('alat') || (h.includes('barang') && !h.includes('nomor'))) {
+        rowToAppend.push(equipmentName || peralatanDipinjam);
+      } else if (h === 'jumlah' || h === 'qty' || h.includes('jumlah') || h.includes('qty')) {
+        rowToAppend.push(qty);
+      } else if (h.includes('tgl_pinjam') || h.includes('tanggal_peminjaman') || (h.includes('pinjam') && !h.includes('peralatan') && !h.includes('id') && !h.includes('catatan'))) {
+        rowToAppend.push(borrowDate);
+      } else if (h.includes('tgl_kembali') || h.includes('tanggal_pengembalian') || (h.includes('kembali') && !h.includes('waktu'))) {
+        rowToAppend.push(returnDate);
+      } else if (h.includes('catatan_pengembalian') || (h.includes('catatan') && h.includes('kembali')) || h.includes('return_note')) {
+        rowToAppend.push(''); // Catatan pengembalian KOSONG saat awal pinjam
+      } else if (h.includes('kondisi') || h.includes('condition')) {
+        rowToAppend.push(''); // Kondisi pengembalian KOSONG saat awal pinjam
+      } else if (h.includes('catatan') || h.includes('keterangan') || h.includes('note')) {
+        rowToAppend.push(notes);
+      } else if (h.includes('status')) {
+        rowToAppend.push(status);
+      } else if (h.includes('foto') || h.includes('link_foto') || h.includes('photo')) {
+        rowToAppend.push(drivePhotoUrl);
+      } else if (h.includes('file_id') || h.includes('drive')) {
+        rowToAppend.push(driveFileId);
+      } else if (h.includes('waktu_dikembalikan') || (h.includes('waktu') && h.includes('kembali'))) {
+        rowToAppend.push('');
+      } else {
+        rowToAppend.push('');
+      }
+    }
+  } else {
+    loanSheet.appendRow(['id_peminjaman', 'timestamp', 'nama_lengkap', 'no_whatsapp', 'kejuruan', 'nomor_barang', 'nama_barang', 'jumlah', 'tgl_pinjam', 'tgl_kembali', 'catatan', 'status', 'link_foto_drive', 'file_id_drive', 'waktu_dikembalikan']);
+    rowToAppend = [
+      idLoan,
+      timestamp,
+      borrowerName,
+      email,
+      kejuruan,
+      equipmentId,
+      equipmentName,
+      qty,
+      borrowDate,
+      returnDate,
+      notes,
+      status,
+      drivePhotoUrl,
+      driveFileId,
+      ''
+    ];
+  }
+  loanSheet.appendRow(rowToAppend);
 
   // 3. Kurangi Stok Kuantitas Tersedia di Tab PERALATAN
   if (equipSheet && (equipmentId || equipmentName)) {
@@ -244,6 +363,7 @@ function handleAddLoan(payload) {
         qty: qty,
         borrowDate: borrowDate,
         returnDate: returnDate,
+        notes: notes,
         photoUrl: drivePhotoUrl
       });
     } catch (mailErr) {
@@ -325,6 +445,11 @@ function sendLoanEmailNotification(data) {
               <td style="padding: 10px 16px; color: #991b1b; font-weight: 700;">Batas Waktu Pengembalian</td>
               <td style="padding: 10px 16px; font-weight: 900; color: #dc2626; font-size: 14px;">${data.returnDate}</td>
             </tr>
+            ${data.notes ? `
+            <tr style="border-bottom: 1px solid #e2e8f0;">
+              <td style="padding: 10px 16px; color: #64748b;">Catatan Kondisi Alat</td>
+              <td style="padding: 10px 16px; font-weight: 600; color: #334155; font-style: italic;">"${data.notes}"</td>
+            </tr>` : ''}
             <tr>
               <td style="padding: 10px 16px; color: #64748b;">Status Saat Ini</td>
               <td style="padding: 10px 16px;">
@@ -390,7 +515,7 @@ function sendLoanEmailNotification(data) {
 // =========================================================================
 
 function handleReturnLoan(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   const loanSheet = getSheetSafe(ss, SHEET_NAMES.LOANS);
   const equipSheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
 
@@ -405,92 +530,241 @@ function handleReturnLoan(payload) {
   const rows = loanSheet.getDataRange().getValues();
   if (rows.length <= 1) return { success: false, message: 'Data peminjaman kosong' };
 
-  // 1. Cari indeks kolom Status
-  let statusColIndex = 9; // Default Kolom I
-  const headers = rows[0];
+  // 1. Cari indeks kolom secara dinamis dari baris header (baris 1)
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colId = -1, colName = -1, colEqId = -1, colEqName = -1, colQty = -1;
+  let statusColIndex = -1, returnTimeColIndex = -1, conditionColIndex = -1, returnNotesColIndex = -1;
+
   for (let c = 0; c < headers.length; c++) {
-    const h = String(headers[c] || '').trim().toLowerCase();
-    if (h === 'status' || h.includes('status')) {
-      statusColIndex = c + 1;
-      break;
+    const h = headers[c];
+    if (h === 'id_peminjaman' || h === 'id_tiket' || h === 'id' || h.includes('tiket') || h.includes('id_peminjaman')) colId = c;
+    else if (h.includes('nama_lengkap') || h.includes('peminjam') || (h.includes('nama') && !h.includes('barang') && !h.includes('peralatan'))) colName = c;
+    else if (h.includes('nomor_barang') || h === 'equipmentid' || h.includes('id_barang')) colEqId = c;
+    else if (h.includes('nama_barang') || h.includes('peralatan') || h.includes('alat') || (h.includes('barang') && !h.includes('nomor'))) colEqName = c;
+    else if (h === 'jumlah' || h === 'qty' || h.includes('jumlah') || h.includes('qty')) colQty = c;
+    else if (h === 'status' || h.includes('status')) statusColIndex = c + 1;
+    else if (h.includes('waktu_dikembalikan') || h.includes('tgl_kembali_aktual') || (h.includes('waktu') && h.includes('kembali'))) returnTimeColIndex = c + 1;
+    else if (h.includes('kondisi') || h.includes('condition')) conditionColIndex = c + 1;
+    else if (h.includes('catatan_pengembalian') || h.includes('return_notes') || (h.includes('catatan') && h.includes('kembali'))) returnNotesColIndex = c + 1;
+  }
+
+  // Jika kolom status belum terdeteksi dari header, cari di baris header secara fleksibel
+  if (statusColIndex === -1) {
+    for (let c = 0; c < headers.length; c++) {
+      if (headers[c].indexOf('stat') !== -1) {
+        statusColIndex = c + 1;
+        break;
+      }
     }
   }
 
-  // 2. Cari baris peminjaman berdasarkan ID Tiket (Kolom B atau Kolom A) atau Nama
+  // Jika kolom kondisi atau catatan_pengembalian belum ada di header, buat kolom baru
+  if (conditionColIndex === -1 && loanSheet.getLastRow() > 0) {
+    const nextCol = loanSheet.getLastColumn() + 1;
+    loanSheet.getRange(1, nextCol).setValue('kondisi');
+    loanSheet.getRange(1, nextCol).setFontWeight('bold');
+    conditionColIndex = nextCol;
+  }
+  if (returnNotesColIndex === -1 && loanSheet.getLastRow() > 0) {
+    const nextCol = loanSheet.getLastColumn() + 1;
+    loanSheet.getRange(1, nextCol).setValue('catatan_pengembalian');
+    loanSheet.getRange(1, nextCol).setFontWeight('bold');
+    returnNotesColIndex = nextCol;
+  }
+
+  // 2. Cari baris peminjaman yang cocok berdasarkan ID tiket di seluruh kolom atau nama peminjam
   let updated = false;
   for (let i = 1; i < rows.length; i++) {
-    const colA = String(rows[i][0] || '').trim().toLowerCase().replace(/\s+/g, '');
-    const colB = String(rows[i][1] || '').trim().toLowerCase().replace(/\s+/g, '');
-    const colC = String(rows[i][2] || '').trim().toLowerCase();
+    const r = rows[i];
+    
+    // Pencocokan ID tiket di baris ini
+    let matchId = false;
+    if (targetId) {
+      // 1. Prioritaskan kolom ID tiket utama (colId atau kolom 0)
+      const primaryIdCol = colId !== -1 ? colId : 0;
+      const primaryIdVal = String(r[primaryIdCol] || '').trim().toLowerCase().replace(/\s+/g, '');
+      if (primaryIdVal === targetId || (primaryIdVal.length >= 6 && primaryIdVal.indexOf(targetId) !== -1) || (targetId.length >= 6 && targetId === primaryIdVal)) {
+        matchId = true;
+      }
 
-    // Cocokkan ID Tiket di kolom B, atau kolom A, atau nama
-    const matchId = targetId && (
-      colB === targetId || 
-      colA === targetId || 
-      colB.includes(targetId) || 
-      targetId.includes(colB) ||
-      colA.includes(targetId) ||
-      targetId.includes(colA)
-    );
-    const matchName = borrowerName && (colC === borrowerName || colC.includes(borrowerName));
+      // 2. Jika belum cocok, periksa kolom lain HANYA jika nilainya persis sama dengan targetId atau diawali pj-
+      if (!matchId) {
+        for (let c = 0; c < r.length; c++) {
+          const cellVal = String(r[c] || '').trim().toLowerCase().replace(/\s+/g, '');
+          if (cellVal && cellVal === targetId) {
+            matchId = true;
+            break;
+          }
+          if (cellVal && targetId.length >= 6 && cellVal.indexOf(targetId) !== -1 && cellVal.indexOf('pj-') !== -1) {
+            matchId = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Pencocokan nama peminjam HANYA jika ID tiket sama sekali tidak disediakan
+    const rowName = colName !== -1 ? String(r[colName] || '').trim().toLowerCase() : '';
+    const matchName = !targetId && borrowerName && rowName && (rowName === borrowerName);
 
     if (matchId || matchName) {
-      loanSheet.getRange(i + 1, statusColIndex).setValue('Dikembalikan');
+      // Tentukan kolom status yang tepat: gunakan statusColIndex dari header, atau cari cell yang berisi 'Dipinjam'
+      let targetStatusCol = statusColIndex;
+      if (targetStatusCol === -1) {
+        for (let c = 0; c < r.length; c++) {
+          const val = String(r[c] || '').trim().toLowerCase();
+          if (val === 'dipinjam' || val.indexOf('pinjam') !== -1) {
+            targetStatusCol = c + 1;
+            break;
+          }
+        }
+      }
+      if (targetStatusCol === -1) targetStatusCol = 12; // Fallback kolom L
+
+      const prevStatus = String(r[targetStatusCol - 1] || '').trim();
+      
+      // Update status menjadi 'Dikembalikan'
+      loanSheet.getRange(i + 1, targetStatusCol).setValue('Dikembalikan');
+
+      // Bersihkan juga cell lain di baris ini jika sempat tertulis 'Dipinjam' karena pergeseran kolom terdahulu
+      for (let c = 0; c < r.length; c++) {
+        const val = String(r[c] || '').trim().toLowerCase();
+        if (val === 'dipinjam') {
+          loanSheet.getRange(i + 1, c + 1).setValue('Dikembalikan');
+        }
+      }
+
+      // Update cap waktu pengembalian
+      if (returnTimeColIndex !== -1) {
+        const nowStr = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'dd/MM/yyyy, HH:mm:ss');
+        loanSheet.getRange(i + 1, returnTimeColIndex).setValue(nowStr);
+      }
+
+      // Update kondisi alat saat dikembalikan
+      if (conditionColIndex !== -1 && (payload.condition || payload.kondisi_barang)) {
+        loanSheet.getRange(i + 1, conditionColIndex).setValue(payload.condition || payload.kondisi_barang);
+      }
+
+      // Update catatan pengembalian
+      if (returnNotesColIndex !== -1 && (payload.returnNotes || payload.catatan_pengembalian)) {
+        loanSheet.getRange(i + 1, returnNotesColIndex).setValue(payload.returnNotes || payload.catatan_pengembalian);
+      }
+
       updated = true;
+
+      // Ambil eqId dan qty dari baris spreadsheet
+      const rowEqId = colEqId !== -1 ? String(r[colEqId] || '') : '';
+      const rowEqName = colEqName !== -1 ? String(r[colEqName] || '') : '';
+      const rowQty = (colQty !== -1 && Number(r[colQty])) ? Number(r[colQty]) : qty;
+      const targetEquip = equipmentId || rowEqId || payload.nama_barang || payload.equipmentName || rowEqName;
+      const returnQty = qty || rowQty || 1;
+
+      // 3. Kembalikan stok peralatan HANYA jika sebelumnya belum berstatus 'Dikembalikan'
+      if (!prevStatus.toLowerCase().includes('kembali') && equipSheet && targetEquip) {
+        updateEquipmentStock(equipSheet, targetEquip, returnQty);
+      }
+
+      // Sinkronkan juga kondisi alat di tab PERALATAN (Baik / Bagus maupun Rusak)
+      if (equipSheet && targetEquip && (payload.condition || payload.kondisi_barang)) {
+        updateEquipmentCondition(equipSheet, targetEquip, payload.condition || payload.kondisi_barang);
+      }
       break;
     }
-  }
-
-  // 3. Kembalikan stok peralatan jika ditemukan
-  if (equipSheet && (equipmentId || payload.nama_barang || payload.equipmentName)) {
-    updateEquipmentStock(equipSheet, equipmentId || payload.nama_barang || payload.equipmentName, qty);
   }
 
   return { 
-    success: true, 
-    message: updated ? 'Status peminjaman berhasil diubah menjadi Dikembalikan di Spreadsheet.' : 'Data ditemukan namun baris tidak cocok.', 
+    success: updated, 
+    message: updated ? 'Status peminjaman berhasil diubah menjadi Dikembalikan di Spreadsheet.' : 'Data peminjaman tidak ditemukan di baris spreadsheet.', 
     loanId: rawId, 
     updated: updated 
   };
 }
 
 function handleAddEquipment(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   initSheetsIfNotExist(ss);
   const sheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
 
   const newId = payload.nomor_barang || payload.id || ('EQ-' + String(sheet.getLastRow()).padStart(3, '0'));
-  sheet.appendRow([
-    newId,
-    payload.nama_barang || payload.name || '',
-    payload.kategori || payload.category || 'Umum',
-    Number(payload.kuantitas_total || payload.totalQty || 1),
-    Number(payload.kuantitas_tersedia || payload.availableQty || 1),
-    payload.status || 'Tersedia',
-    payload.lokasi || payload.location || '',
-    payload.deskripsi || payload.description || payload.note || ''
-  ]);
+  const name = payload.nama_barang || payload.name || '';
+  const cat = payload.kategori || payload.category || 'Umum';
+  const total = Number(payload.kuantitas_total || payload.totalQty || 1);
+  const avail = Number(payload.kuantitas_tersedia || payload.availableQty || total);
+  const status = payload.status || (avail > 0 ? 'Tersedia' : 'Habis');
+  const loc = payload.lokasi || payload.location || '';
+  const desc = payload.deskripsi || payload.description || payload.note || payload.deskrisi || '';
+
+  const headers = sheet.getLastRow() > 0 
+    ? sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 8)).getValues()[0].map(function(h) { return String(h || '').trim().toLowerCase(); })
+    : [];
+
+  let rowToAppend = [];
+  if (headers.length > 0 && headers[0] !== '') {
+    for (let c = 0; c < headers.length; c++) {
+      const h = headers[c];
+      if (h.includes('nomor') || h === 'id' || h.includes('id_barang') || h.includes('kode')) rowToAppend.push(newId);
+      else if (h.includes('nama')) rowToAppend.push(name);
+      else if (h.includes('kategori') || h.includes('category') || h.includes('lantai')) rowToAppend.push(cat);
+      else if (h.includes('total')) rowToAppend.push(total);
+      else if (h.includes('tersedia') || h.includes('available') || h.includes('stok') || h.includes('qty')) rowToAppend.push(avail);
+      else if (h.includes('status')) rowToAppend.push(status);
+      else if (h.includes('lokasi') || h.includes('location')) rowToAppend.push(loc);
+      else if (h.includes('deskripsi') || h.includes('description') || h.includes('note') || h.includes('deskrisi') || h.includes('keterangan')) rowToAppend.push(desc);
+      else rowToAppend.push('');
+    }
+  } else {
+    sheet.appendRow(['nomor_barang', 'nama_barang', 'kategori', 'kuantitas_total', 'kuantitas_tersedia', 'status', 'lokasi', 'deskripsi']);
+    rowToAppend = [newId, name, cat, total, avail, status, loc, desc];
+  }
+  sheet.appendRow(rowToAppend);
 
   return { success: true, message: 'Peralatan berhasil ditambahkan.', id: newId };
 }
 
 function handleUpdateEquipment(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   const sheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
   if (!sheet) throw new Error('Sheet PERALATAN tidak ditemukan');
 
-  const targetId = String(payload.nomor_barang || payload.id);
+  const targetId = String(payload.nomor_barang || payload.id).trim().toLowerCase();
   const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return { success: false, message: 'Data peralatan kosong' };
+
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colId = 0, colName = 1, colCat = 2, colTotal = 3, colAvail = 4, colStatus = 5, colLoc = 6, colDesc = 7, colCond = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const h = headers[c];
+    if (h.includes('nomor') || h === 'id' || h.includes('kode')) colId = c;
+    else if (h.includes('nama')) colName = c;
+    else if (h.includes('kategori') || h.includes('category')) colCat = c;
+    else if (h.includes('total')) colTotal = c;
+    else if (h.includes('tersedia') || h.includes('available') || h.includes('stok') || h.includes('qty')) colAvail = c;
+    else if (h.includes('status')) colStatus = c;
+    else if (h.includes('lokasi') || h.includes('location')) colLoc = c;
+    else if (h.includes('deskripsi') || h.includes('description') || h.includes('note') || h.includes('deskrisi')) colDesc = c;
+    else if (h.includes('kondisi') || h.includes('condition')) colCond = c;
+  }
 
   for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === targetId) {
-      sheet.getRange(i + 1, 2).setValue(payload.nama_barang || payload.name || rows[i][1]);
-      sheet.getRange(i + 1, 3).setValue(payload.kategori || payload.category || rows[i][2]);
-      sheet.getRange(i + 1, 4).setValue(Number(payload.kuantitas_total || payload.totalQty || rows[i][3]));
-      sheet.getRange(i + 1, 5).setValue(Number(payload.kuantitas_tersedia || payload.availableQty || rows[i][4]));
-      sheet.getRange(i + 1, 6).setValue(payload.status || rows[i][5]);
-      sheet.getRange(i + 1, 7).setValue(payload.lokasi || payload.location || rows[i][6]);
-      sheet.getRange(i + 1, 8).setValue(payload.deskripsi || payload.description || payload.note || rows[i][7]);
+    const rowId = String(rows[i][colId] || '').trim().toLowerCase();
+    if (rowId === targetId || rowId.replace(/\s+/g, '') === targetId.replace(/\s+/g, '')) {
+      if (payload.nama_barang || payload.name) sheet.getRange(i + 1, colName + 1).setValue(payload.nama_barang || payload.name);
+      if (payload.kategori || payload.category) sheet.getRange(i + 1, colCat + 1).setValue(payload.kategori || payload.category);
+      if (payload.kuantitas_total !== undefined || payload.totalQty !== undefined) {
+        sheet.getRange(i + 1, colTotal + 1).setValue(Number(payload.kuantitas_total ?? payload.totalQty));
+      }
+      if (payload.kuantitas_tersedia !== undefined || payload.availableQty !== undefined) {
+        sheet.getRange(i + 1, colAvail + 1).setValue(Number(payload.kuantitas_tersedia ?? payload.availableQty));
+      }
+      if (payload.status) sheet.getRange(i + 1, colStatus + 1).setValue(payload.status);
+      if (payload.lokasi || payload.location) sheet.getRange(i + 1, colLoc + 1).setValue(payload.lokasi || payload.location);
+      if (payload.deskripsi || payload.description || payload.note || payload.deskrisi) {
+        sheet.getRange(i + 1, colDesc + 1).setValue(payload.deskripsi || payload.description || payload.note || payload.deskrisi);
+      }
+      if (colCond !== -1 && (payload.kondisi_barang || payload.condition)) {
+        sheet.getRange(i + 1, colCond + 1).setValue(payload.kondisi_barang || payload.condition);
+      }
       return { success: true, message: 'Peralatan berhasil diperbarui.' };
     }
   }
@@ -499,7 +773,7 @@ function handleUpdateEquipment(payload) {
 }
 
 function handleDeleteEquipment(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   const sheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
   if (!sheet) throw new Error('Sheet PERALATAN tidak ditemukan');
 
@@ -521,7 +795,7 @@ function handleDeleteEquipment(payload) {
 // =========================================================================
 
 function handleAddMaintenance(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   initSheetsIfNotExist(ss);
   const sheet = getSheetSafe(ss, SHEET_NAMES.MAINTENANCE);
   const equipSheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
@@ -537,7 +811,7 @@ function handleAddMaintenance(payload) {
   const notes = payload.catatan_kerusakan || payload.notes || payload.issue || '';
   const technician = payload.teknisi || payload.technician || 'Petugas Lab';
   const cost = Number(payload.biaya || payload.cost || 0);
-  const status = payload.status || 'Sedang Berjalan';
+  const status = payload.status || 'Belum Dikirim';
 
   // Periksa apakah sheet kosong / belum ada header
   const rows = sheet.getDataRange().getValues();
@@ -573,12 +847,13 @@ function handleAddMaintenance(payload) {
 }
 
 function handleCompleteMaintenance(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   const sheet = getSheetSafe(ss, SHEET_NAMES.MAINTENANCE);
   const equipSheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
 
   const mtId = String(payload.id_pemeliharaan || payload.id || payload.maintenanceId || '').trim().toLowerCase();
-  const eqId = payload.nomor_barang || payload.equipmentId || '';
+  let eqId = payload.nomor_barang || payload.equipmentId || '';
+  let eqName = payload.nama_barang || payload.equipmentName || '';
   let qty = parseInt(payload.jumlah_rusak || payload.jumlah || payload.qty || 0);
 
   let updated = false;
@@ -591,12 +866,16 @@ function handleCompleteMaintenance(payload) {
       let colId = 0;
       let colStatus = rows[0].length - 1;
       let colQty = -1;
+      let colEqId = -1;
+      let colEqName = -1;
 
       for (let c = 0; c < headers.length; c++) {
         const h = headers[c];
         if (h === 'id' || h === 'id_pemeliharaan' || h.includes('id_pemeliharaan')) colId = c;
         else if (h.includes('status')) colStatus = c;
         else if (h.includes('jumlah') || h.includes('qty') || h.includes('rusak')) colQty = c;
+        else if (h.includes('nomor') || h.includes('equipmentid') || h === 'id_barang') colEqId = c;
+        else if (h.includes('nama') || h.includes('equipmentname') || h === 'barang') colEqName = c;
       }
 
       for (let i = 1; i < rows.length; i++) {
@@ -605,6 +884,12 @@ function handleCompleteMaintenance(payload) {
           sheet.getRange(i + 1, colStatus + 1).setValue('Selesai');
           if (!qty && colQty !== -1) {
             qty = Number(rows[i][colQty]) || 1;
+          }
+          if (!eqId && colEqId !== -1) {
+            eqId = rows[i][colEqId];
+          }
+          if (!eqName && colEqName !== -1) {
+            eqName = rows[i][colEqName];
           }
           updated = true;
           break;
@@ -616,8 +901,8 @@ function handleCompleteMaintenance(payload) {
   if (!qty) qty = 1;
 
   // Kembalikan stok kuantitas tersedia di tab PERALATAN
-  if (equipSheet && (eqId || payload.nama_barang || payload.equipmentName)) {
-    updateEquipmentStock(equipSheet, eqId || payload.nama_barang || payload.equipmentName, qty);
+  if (equipSheet && (eqId || eqName)) {
+    updateEquipmentStock(equipSheet, eqId || eqName, qty);
   }
 
   return { 
@@ -628,10 +913,297 @@ function handleCompleteMaintenance(payload) {
   };
 }
 
+function handleUpdateMaintenanceStatus(payload) {
+  const ss = getSpreadsheet();
+  const sheet = getSheetSafe(ss, SHEET_NAMES.MAINTENANCE);
+
+  const mtId = String(payload.id_pemeliharaan || payload.id || payload.maintenanceId || '').trim().toLowerCase();
+  const newStatus = payload.status || 'Dikirim / Dalam Servis';
+
+  if (newStatus.toLowerCase().includes('selesai')) {
+    return handleCompleteMaintenance(payload);
+  }
+
+  if (!sheet) throw new Error('Sheet PEMELIHARAAN tidak ditemukan');
+
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) {
+    throw new Error('Data pemeliharaan kosong di spreadsheet');
+  }
+
+  const headers = rows[0].map(function(h) { return String(h).trim().toLowerCase(); });
+  let colId = 0;
+  let colStatus = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const h = headers[c];
+    if (h === 'id' || h === 'id_pemeliharaan' || h.includes('id_pemeliharaan')) colId = c;
+    else if (h.includes('status')) colStatus = c;
+  }
+
+  if (colStatus === -1) {
+    colStatus = rows[0].length - 1;
+  }
+
+  let updated = false;
+  for (let i = 1; i < rows.length; i++) {
+    const rowId = String(rows[i][colId] || '').trim().toLowerCase();
+    if (rowId === mtId || (rowId && (rowId.includes(mtId) || mtId.includes(rowId)))) {
+      sheet.getRange(i + 1, colStatus + 1).setValue(newStatus);
+      updated = true;
+      break;
+    }
+  }
+
+  return {
+    success: true,
+    message: 'Status pemeliharaan berhasil diubah menjadi: ' + newStatus,
+    id: mtId,
+    status: newStatus,
+    updated: updated
+  };
+}
+
+// =========================================================================
+// 4.5. MANAJEMEN AUTENTIKASI ADMIN & KEAMANAN 5 PETUGAS
+// =========================================================================
+
+function handleAdminLogin(payload) {
+  const ss = getSpreadsheet();
+  initSheetsIfNotExist(ss);
+  const sheet = getSheetSafe(ss, SHEET_NAMES.ADMIN);
+  if (!sheet) throw new Error('Sheet ADMIN_PETUGAS tidak ditemukan');
+
+  const email = String(payload.email || '').trim().toLowerCase();
+  const password = String(payload.password || '');
+
+  if (!email || !password) {
+    return { success: false, message: 'Email dan kata sandi wajib diisi.' };
+  }
+
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) {
+    return { success: false, message: 'Belum ada data admin terdaftar.' };
+  }
+
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  const colId = headers.indexOf('id_admin');
+  const colName = headers.indexOf('nama_lengkap');
+  const colEmail = headers.indexOf('email');
+  const colPass = headers.indexOf('password');
+  const colRole = headers.indexOf('role');
+  const colStatus = headers.indexOf('status');
+  const colLastLogin = headers.indexOf('terakhir_login');
+
+  let adminFound = null;
+  let rowIndex = -1;
+
+  for (let i = 1; i < rows.length; i++) {
+    const rowEmail = String(rows[i][colEmail !== -1 ? colEmail : 2] || '').trim().toLowerCase();
+    if (rowEmail === email) {
+      rowIndex = i + 1;
+      adminFound = {
+        id: String(rows[i][colId !== -1 ? colId : 0] || ''),
+        fullName: String(rows[i][colName !== -1 ? colName : 1] || 'Petugas Admin'),
+        email: rowEmail,
+        password: String(rows[i][colPass !== -1 ? colPass : 3] || ''),
+        role: String(rows[i][colRole !== -1 ? colRole : 4] || 'Petugas Inventaris'),
+        status: String(rows[i][colStatus !== -1 ? colStatus : 5] || 'Aktif')
+      };
+      break;
+    }
+  }
+
+  if (!adminFound) {
+    return { success: false, message: 'Email tidak terdaftar sebagai petugas resmi BBPVP.' };
+  }
+
+  if (adminFound.status.toLowerCase() !== 'aktif') {
+    return { success: false, message: 'Akun admin Anda sedang dinonaktifkan. Hubungi Super Admin.' };
+  }
+
+  if (adminFound.password !== password) {
+    return { success: false, message: 'Kata sandi salah. Silakan periksa kembali kata sandi Anda.' };
+  }
+
+  // Update cap waktu terakhir login
+  try {
+    const targetCol = colLastLogin !== -1 ? colLastLogin + 1 : 7;
+    sheet.getRange(rowIndex, targetCol).setValue(new Date().toLocaleString('id-ID'));
+  } catch (e) {
+    Logger.log('Gagal mencatat log login: ' + e.toString());
+  }
+
+  return {
+    success: true,
+    message: 'Login berhasil! Selamat bertugas.',
+    admin: {
+      id: adminFound.id,
+      fullName: adminFound.fullName,
+      email: adminFound.email,
+      role: adminFound.role
+    }
+  };
+}
+
+function handleRegisterAdmin(payload) {
+  const ss = getSpreadsheet();
+  initSheetsIfNotExist(ss);
+  const sheet = getSheetSafe(ss, SHEET_NAMES.ADMIN);
+  if (!sheet) throw new Error('Sheet ADMIN_PETUGAS tidak ditemukan');
+
+  const authKey = String(payload.authKey || payload.authCode || '').trim();
+  const fullName = String(payload.fullName || payload.nama_lengkap || '').trim();
+  const email = String(payload.email || '').trim().toLowerCase();
+  const password = String(payload.password || '');
+
+  // 1. Validasi Kode Otorisasi Petugas (Master Secret Key)
+  if (authKey !== ADMIN_REGISTRATION_KEY) {
+    return {
+      success: false,
+      message: 'Kode Otorisasi Petugas salah! Akses pendaftaran ditolak demi keamanan.'
+    };
+  }
+
+  if (!fullName || !email || !password) {
+    return { success: false, message: 'Nama lengkap, email, dan kata sandi wajib diisi.' };
+  }
+
+  if (password.length < 5) {
+    return { success: false, message: 'Kata sandi minimal 5 karakter.' };
+  }
+
+  const rows = sheet.getDataRange().getValues();
+  const headers = rows.length > 0 ? rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); }) : [];
+  const colEmail = headers.indexOf('email');
+  const colStatus = headers.indexOf('status');
+
+  // 2. Cek apakah email sudah terdaftar
+  let activeAdminCount = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const rowEmail = String(rows[i][colEmail !== -1 ? colEmail : 2] || '').trim().toLowerCase();
+    const rowStatus = String(rows[i][colStatus !== -1 ? colStatus : 5] || 'Aktif').trim().toLowerCase();
+
+    if (rowEmail === email) {
+      return { success: false, message: 'Email ini sudah terdaftar sebagai petugas admin.' };
+    }
+    if (rowStatus === 'aktif') {
+      activeAdminCount++;
+    }
+  }
+
+  // 3. Batasi kuota maksimal 5 petugas admin
+  if (activeAdminCount >= MAX_ADMIN_LIMIT) {
+    return {
+      success: false,
+      message: 'Batas kuota maksimal ' + MAX_ADMIN_LIMIT + ' petugas admin telah tercapai! Hubungi Super Admin.'
+    };
+  }
+
+  const newId = 'ADM-' + String(sheet.getLastRow()).padStart(3, '0');
+  const role = activeAdminCount === 0 ? 'Super Admin' : 'Petugas Inventaris';
+  const nowStr = new Date().toISOString();
+
+  sheet.appendRow([
+    newId,
+    fullName,
+    email,
+    password,
+    role,
+    'Aktif',
+    '',
+    nowStr
+  ]);
+
+  return {
+    success: true,
+    message: 'Akun petugas admin baru berhasil didaftarkan!',
+    admin: {
+      id: newId,
+      fullName: fullName,
+      email: email,
+      role: role
+    }
+  };
+}
+
+function handleGetAdmins() {
+  const ss = getSpreadsheet();
+  initSheetsIfNotExist(ss);
+  const sheet = getSheetSafe(ss, SHEET_NAMES.ADMIN);
+  if (!sheet) return { success: true, admins: [], total: 0, maxLimit: MAX_ADMIN_LIMIT };
+
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return { success: true, admins: [], total: 0, maxLimit: MAX_ADMIN_LIMIT };
+
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  const colId = headers.indexOf('id_admin');
+  const colName = headers.indexOf('nama_lengkap');
+  const colEmail = headers.indexOf('email');
+  const colRole = headers.indexOf('role');
+  const colStatus = headers.indexOf('status');
+  const colLastLogin = headers.indexOf('terakhir_login');
+
+  const admins = [];
+  for (let i = 1; i < rows.length; i++) {
+    const email = String(rows[i][colEmail !== -1 ? colEmail : 2] || '').trim();
+    if (!email) continue;
+    admins.push({
+      id: String(rows[i][colId !== -1 ? colId : 0] || ''),
+      fullName: String(rows[i][colName !== -1 ? colName : 1] || 'Petugas'),
+      email: email,
+      role: String(rows[i][colRole !== -1 ? colRole : 4] || 'Petugas Inventaris'),
+      status: String(rows[i][colStatus !== -1 ? colStatus : 5] || 'Aktif'),
+      lastLogin: String(rows[i][colLastLogin !== -1 ? colLastLogin : 6] || '-')
+    });
+  }
+
+  return {
+    success: true,
+    admins: admins,
+    total: admins.length,
+    maxLimit: MAX_ADMIN_LIMIT
+  };
+}
+
 function handleForgotPassword(payload) {
-  const email = (payload.email || '').trim();
+  const email = (payload.email || '').trim().toLowerCase();
   if (!email || email.indexOf('@') === -1) {
-    return { result: 'error', message: 'Email tidak valid.' };
+    return { result: 'error', success: false, message: 'Email tidak valid.' };
+  }
+
+  const ss = getSpreadsheet();
+  initSheetsIfNotExist(ss);
+  const sheet = getSheetSafe(ss, SHEET_NAMES.ADMIN);
+  let adminFound = false;
+  let adminRowIndex = -1;
+  let colPassIndex = 3;
+
+  if (sheet) {
+    const rows = sheet.getDataRange().getValues();
+    if (rows.length > 0) {
+      const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+      const colEmail = headers.indexOf('email');
+      const colPass = headers.indexOf('password');
+      if (colPass !== -1) colPassIndex = colPass;
+
+      for (let i = 1; i < rows.length; i++) {
+        const rowEmail = String(rows[i][colEmail !== -1 ? colEmail : 2] || '').trim().toLowerCase();
+        if (rowEmail === email) {
+          adminFound = true;
+          adminRowIndex = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  if (sheet && !adminFound) {
+    return {
+      result: 'error',
+      success: false,
+      message: 'Email ini tidak terdaftar sebagai petugas admin resmi.'
+    };
   }
 
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -640,16 +1212,21 @@ function handleForgotPassword(payload) {
     tempPassword += chars.charAt(Math.floor(Math.random() * chars.length));
   }
 
+  // Update sandi baru langsung di sheet database
+  if (sheet && adminRowIndex !== -1) {
+    sheet.getRange(adminRowIndex, colPassIndex + 1).setValue(tempPassword);
+  }
+
   const subject = '🔐 Pemulihan Kata Sandi Admin - BBPVP Bandung';
   const htmlBody = `
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
       <h2 style="color: #1e40af; margin-top: 0;">Pemulihan Kata Sandi Admin</h2>
-      <p>Halo Admin,</p>
-      <p>Berikut adalah kata sandi sementara Anda untuk masuk ke Portal Admin Inventaris BBPVP Bandung:</p>
+      <p>Halo Petugas Admin,</p>
+      <p>Berikut adalah kata sandi pemulihan baru Anda untuk masuk ke Portal Admin Inventaris BBPVP Bandung:</p>
       <div style="background-color: #f1f5f9; padding: 15px; border-radius: 8px; text-align: center; margin: 20px 0;">
         <span style="font-size: 22px; font-weight: bold; font-family: monospace; color: #1e293b; letter-spacing: 2px;">${tempPassword}</span>
       </div>
-      <p style="font-size: 12px; color: #64748b;">Silakan gunakan kata sandi ini untuk login ke portal.</p>
+      <p style="font-size: 12px; color: #64748b;">Gunakan kata sandi sementara ini untuk login. Demi keamanan, jangan bagikan kata sandi ini kepada siapa pun.</p>
     </div>
   `;
 
@@ -659,9 +1236,14 @@ function handleForgotPassword(payload) {
       subject: subject,
       htmlBody: htmlBody
     });
-    return { result: 'success', tempPassword: tempPassword };
+    return {
+      result: 'success',
+      success: true,
+      tempPassword: tempPassword,
+      message: 'Sandi baru telah dikirimkan ke Gmail: ' + email
+    };
   } catch (err) {
-    return { result: 'error', message: 'Gagal kirim email: ' + err.toString() };
+    return { result: 'error', success: false, message: 'Gagal kirim email: ' + err.toString() };
   }
 }
 
@@ -670,17 +1252,21 @@ function handleForgotPassword(payload) {
 // =========================================================================
 
 function getAllData() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet();
   initSheetsIfNotExist(ss);
 
   const equipSheet = getSheetSafe(ss, SHEET_NAMES.EQUIPMENT);
   const loanSheet = getSheetSafe(ss, SHEET_NAMES.LOANS);
   const maintSheet = getSheetSafe(ss, SHEET_NAMES.MAINTENANCE);
+  const userSheet = getSheetSafe(ss, SHEET_NAMES.USERS);
+  const instructorSheet = getSheetSafe(ss, SHEET_NAMES.INSTRUCTORS);
 
   return {
     equipment: parseEquipmentSheet(equipSheet),
     loans: parseLoansSheet(loanSheet),
-    maintenance: parseMaintenanceSheet(maintSheet)
+    maintenance: parseMaintenanceSheet(maintSheet),
+    users: parseUsersSheet(userSheet),
+    instructors: parseInstructorsSheet(instructorSheet)
   };
 }
 
@@ -689,8 +1275,8 @@ function parseEquipmentSheet(sheet) {
   const rows = sheet.getDataRange().getValues();
   if (rows.length <= 1) return [];
 
-  const headers = rows[0].map(function(h) { return String(h).trim().toLowerCase(); });
-  let colId = -1, colName = -1, colCat = -1, colTotal = -1, colAvail = -1, colStatus = -1, colLoc = -1, colDesc = -1;
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colId = -1, colName = -1, colCat = -1, colTotal = -1, colAvail = -1, colStatus = -1, colLoc = -1, colDesc = -1, colCond = -1, colImage = -1;
 
   for (let c = 0; c < headers.length; c++) {
     const h = headers[c];
@@ -701,7 +1287,9 @@ function parseEquipmentSheet(sheet) {
     else if (h.includes('tersedia') || h.includes('available') || h.includes('stok') || h.includes('qty')) colAvail = c;
     else if (h.includes('status')) colStatus = c;
     else if (h.includes('lokasi') || h.includes('location')) colLoc = c;
-    else if (h.includes('deskripsi') || h.includes('keterangan') || h.includes('description') || h.includes('note')) colDesc = c;
+    else if (h.includes('kondisi') || h.includes('condition')) colCond = c;
+    else if (h.includes('foto') || h.includes('gambar') || h.includes('image')) colImage = c;
+    else if (h.includes('deskripsi') || h.includes('keterangan') || h.includes('description') || h.includes('note') || h.includes('deskrisi')) colDesc = c;
   }
 
   const list = [];
@@ -709,26 +1297,41 @@ function parseEquipmentSheet(sheet) {
     const r = rows[i];
     if (!r[0] && !r[1]) continue;
 
-    const id = colId !== -1 ? String(r[colId]) : String(r[0]);
-    const name = colName !== -1 ? String(r[colName]) : String(r[1]);
-    const category = colCat !== -1 ? String(r[colCat]) : (r[2] || 'Umum');
+    const id = colId !== -1 ? String(r[colId] || '') : String(r[0] || '');
+    const name = colName !== -1 ? String(r[colName] || '') : String(r[1] || '');
+    if (!id && !name) continue;
+
+    const category = colCat !== -1 ? String(r[colCat] || 'Umum') : (r[2] || 'Umum');
     const totalQty = colTotal !== -1 ? (Number(r[colTotal]) || 0) : (Number(r[3]) || 0);
     const availableQty = colAvail !== -1 ? (Number(r[colAvail]) || 0) : (Number(r[4]) || 0);
-    const status = colStatus !== -1 ? String(r[colStatus]) : (r[5] || 'Tersedia');
-    const location = colLoc !== -1 ? String(r[colLoc]) : (r[6] || '');
-    const description = colDesc !== -1 ? String(r[colDesc]) : (r[7] || '');
+    const status = colStatus !== -1 ? String(r[colStatus] || 'Tersedia') : (r[5] || 'Tersedia');
+    const location = colLoc !== -1 ? String(r[colLoc] || '') : (r[6] || '');
+    const description = colDesc !== -1 ? String(r[colDesc] || '') : (r[7] || '');
+    const condition = colCond !== -1 ? String(r[colCond] || 'Baik / Bagus') : 'Baik / Bagus';
+    const imageUrl = colImage !== -1 ? String(r[colImage] || '') : '';
 
     list.push({
       id: id,
+      nomor_barang: id,
       name: name,
+      nama_barang: name,
       category: category,
+      kategori: category,
       totalQty: totalQty || availableQty || 1,
+      kuantitas_total: totalQty || availableQty || 1,
       availableQty: availableQty,
+      kuantitas_tersedia: availableQty,
       qty: availableQty,
-      status: status,
+      status: status || (availableQty > 0 ? 'Tersedia' : 'Habis'),
       location: location,
+      lokasi: location,
       description: description,
-      note: description
+      deskripsi: description,
+      note: description,
+      condition: condition,
+      kondisi_barang: condition,
+      imageUrl: imageUrl,
+      foto: imageUrl
     });
   }
   return list;
@@ -739,21 +1342,24 @@ function parseLoansSheet(sheet) {
   const rows = sheet.getDataRange().getValues();
   if (rows.length <= 1) return [];
 
-  const headers = rows[0].map(function(h) { return String(h).trim().toLowerCase(); });
-  let colId = -1, colTime = -1, colName = -1, colEmail = -1, colKejuruan = -1, colEqId = -1, colEqName = -1, colQty = -1, colBorrowDate = -1, colReturnDate = -1, colStatus = -1, colPhoto = -1, colDriveId = -1;
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colId = -1, colTime = -1, colName = -1, colEmail = -1, colKejuruan = -1, colEqId = -1, colEqName = -1, colQty = -1, colBorrowDate = -1, colReturnDate = -1, colStatus = -1, colPhoto = -1, colDriveId = -1, colNotes = -1, colCondition = -1, colReturnNotes = -1;
 
   for (let c = 0; c < headers.length; c++) {
     const h = headers[c];
-    if (h === 'timestamp' || h.includes('time') || h.includes('waktu')) colTime = c;
-    else if (h === 'id_peminjaman' || h === 'id_tiket' || h === 'id' || h.includes('tiket')) colId = c;
+    if (h === 'id_peminjaman' || h === 'id_tiket' || h === 'id' || h.includes('id_peminjaman')) colId = c;
+    else if (h === 'timestamp' || h.includes('time') || (h.includes('waktu') && !h.includes('kembali'))) colTime = c;
     else if (h.includes('nama_lengkap') || h.includes('peminjam') || (h.includes('nama') && !h.includes('barang') && !h.includes('peralatan'))) colName = c;
-    else if (h.includes('email')) colEmail = c;
+    else if (h.includes('whatsapp') || h.includes('email') || h.includes('kontak') || h.includes('telepon')) colEmail = c;
     else if (h.includes('kejuruan') || h.includes('jurusan')) colKejuruan = c;
-    else if (h.includes('nomor_barang') || h === 'equipmentid') colEqId = c;
-    else if (h.includes('peralatan') || h.includes('nama_barang') || h.includes('alat') || h.includes('barang')) colEqName = c;
-    else if (h === 'jumlah' || h === 'qty' || h === 'jumlah_pinjam') colQty = c;
-    else if (h.includes('tgl_pinjam') || h.includes('tanggal_peminjaman') || (h.includes('pinjam') && !h.includes('peralatan'))) colBorrowDate = c;
-    else if (h.includes('tgl_kembali') || h.includes('tanggal_pengembalian') || h.includes('kembali')) colReturnDate = c;
+    else if (h.includes('nomor_barang') || h === 'equipmentid' || h.includes('id_barang')) colEqId = c;
+    else if (h.includes('nama_barang') || h.includes('peralatan') || h.includes('alat') || (h.includes('barang') && !h.includes('nomor'))) colEqName = c;
+    else if (h === 'jumlah' || h === 'qty' || h.includes('jumlah') || h.includes('qty')) colQty = c;
+    else if (h.includes('tgl_pinjam') || h.includes('tanggal_peminjaman') || (h.includes('pinjam') && !h.includes('peralatan') && !h.includes('id') && !h.includes('catatan'))) colBorrowDate = c;
+    else if (h.includes('tgl_kembali') || h.includes('tanggal_pengembalian') || (h.includes('kembali') && !h.includes('waktu'))) colReturnDate = c;
+    else if (h.includes('catatan_pengembalian') || h.includes('return_notes') || (h.includes('catatan') && h.includes('kembali'))) colReturnNotes = c;
+    else if (h.includes('catatan') || h.includes('keterangan') || h.includes('note')) colNotes = c;
+    else if (h.includes('kondisi') || h.includes('condition')) colCondition = c;
     else if (h.includes('status')) colStatus = c;
     else if (h.includes('foto') || h.includes('link_foto') || h.includes('photo')) colPhoto = c;
     else if (h.includes('file_id') || h.includes('drive')) colDriveId = c;
@@ -770,29 +1376,99 @@ function parseLoansSheet(sheet) {
       return String(val);
     };
 
-    const rawEqName = colEqName !== -1 ? String(r[colEqName] || '') : String(r[5] || r[6] || '');
-    let itemQty = 1;
-    if (colQty !== -1 && !isNaN(Number(r[colQty])) && Number(r[colQty]) > 0 && Number(r[colQty]) < 10000) {
-      itemQty = Number(r[colQty]);
-    } else {
+    // Deteksi jika baris sempat tergeser (timestamp di kolom 0, ID tiket di kolom 1)
+    const isLegacyShifted = (String(r[0] || '').includes('/') || String(r[0] || '').includes(':')) && String(r[1] || '').toUpperCase().indexOf('PJ-') === 0;
+
+    let id, time, borrower, contact, dept, eqId, rawEqName, itemQty, bDate, rDate, photo, driveId, notes;
+
+    if (isLegacyShifted) {
+      id = String(r[1] || ('PJ-' + i));
+      time = String(r[0] || '');
+      borrower = String(r[2] || '');
+      contact = String(r[3] || '');
+      dept = String(r[4] || '');
+      rawEqName = String(r[5] || '');
+      eqId = rawEqName.replace(/\s*\(\d+\s*Unit\)/i, '').trim();
+      itemQty = 1;
       const match = rawEqName.match(/\((\d+)\s*Unit\)/i);
       if (match) itemQty = parseInt(match[1]);
+      bDate = formatDate(r[6]);
+      rDate = formatDate(r[7]);
+      photo = String(r[9] || '');
+      driveId = String(r[10] || '');
+      notes = colNotes !== -1 ? String(r[colNotes] || '') : '';
+    } else {
+      id = colId !== -1 ? String(r[colId] || '') : String(r[0] || ('PJ-' + i));
+      time = colTime !== -1 ? String(r[colTime] || '') : String(r[1] || '');
+      borrower = colName !== -1 ? String(r[colName] || '') : String(r[2] || '');
+      contact = colEmail !== -1 ? String(r[colEmail] || '') : String(r[3] || '');
+      dept = colKejuruan !== -1 ? String(r[colKejuruan] || '') : String(r[4] || '');
+      eqId = colEqId !== -1 ? String(r[colEqId] || '') : String(r[5] || '');
+      rawEqName = colEqName !== -1 ? String(r[colEqName] || '') : String(r[6] || '');
+      
+      itemQty = 1;
+      if (colQty !== -1 && !isNaN(Number(r[colQty])) && Number(r[colQty]) > 0 && Number(r[colQty]) < 10000) {
+        itemQty = Number(r[colQty]);
+      } else {
+        const match = rawEqName.match(/\((\d+)\s*Unit\)/i);
+        if (match) itemQty = parseInt(match[1]);
+      }
+
+      bDate = colBorrowDate !== -1 ? formatDate(r[colBorrowDate]) : formatDate(r[8]);
+      rDate = colReturnDate !== -1 ? formatDate(r[colReturnDate]) : formatDate(r[9]);
+      notes = colNotes !== -1 ? String(r[colNotes] || '') : '';
+      photo = colPhoto !== -1 ? String(r[colPhoto] || '') : String(r[11] || '');
+      driveId = colDriveId !== -1 ? String(r[colDriveId] || '') : String(r[12] || '');
+    }
+
+    // Deteksi status: prioritaskan kolom status dari header atau cari nilai 'Dikembalikan' / 'Kembali' di seluruh cell
+    let cleanStatus = 'Dipinjam';
+    const explicitStatus = colStatus !== -1 ? String(r[colStatus] || '').trim().toLowerCase() : '';
+    if (explicitStatus.includes('kembali') || explicitStatus.includes('selesai')) {
+      cleanStatus = 'Dikembalikan';
+    } else {
+      for (let c = 0; c < r.length; c++) {
+        const cellVal = String(r[c] || '').trim().toLowerCase();
+        if (cellVal.includes('kembali') || cellVal.includes('selesai')) {
+          cleanStatus = 'Dikembalikan';
+          break;
+        }
+      }
     }
 
     list.push({
-      id: colId !== -1 ? String(r[colId]) : String(r[0] || ('PJ-' + i)),
-      timestamp: colTime !== -1 ? String(r[colTime]) : String(r[1] || ''),
-      borrowerName: colName !== -1 ? String(r[colName]) : String(r[2] || ''),
-      email: colEmail !== -1 ? String(r[colEmail]) : String(r[3] || ''),
-      kejuruan: colKejuruan !== -1 ? String(r[colKejuruan]) : String(r[4] || ''),
-      equipmentId: colEqId !== -1 ? String(r[colEqId]) : String(r[5] || ''),
+      id: id,
+      id_peminjaman: id,
+      id_tiket: id,
+      timestamp: time,
+      borrowerName: borrower,
+      nama_lengkap: borrower,
+      email: contact,
+      no_whatsapp: contact,
+      whatsapp: contact,
+      kejuruan: dept,
+      equipmentId: eqId,
+      nomor_barang: eqId,
       equipmentName: rawEqName,
+      nama_barang: rawEqName,
       qty: itemQty,
-      borrowDate: colBorrowDate !== -1 ? formatDate(r[colBorrowDate]) : formatDate(r[6] || r[8]),
-      returnDate: colReturnDate !== -1 ? formatDate(r[colReturnDate]) : formatDate(r[7] || r[9]),
-      status: colStatus !== -1 ? String(r[colStatus]) : String(r[8] || r[10] || 'Dipinjam'),
-      photoUrl: colPhoto !== -1 ? String(r[colPhoto]) : String(r[9] || r[11] || ''),
-      driveFileId: colDriveId !== -1 ? String(r[colDriveId]) : String(r[10] || r[12] || '')
+      jumlah: itemQty,
+      borrowDate: bDate,
+      tgl_pinjam: bDate,
+      returnDate: rDate,
+      tgl_kembali: rDate,
+      catatan: notes,
+      borrowNotes: notes,
+      keterangan: notes,
+      catatan_peminjaman: notes,
+      status: cleanStatus,
+      condition: colCondition !== -1 ? String(r[colCondition] || '') : '',
+      kondisi_barang: colCondition !== -1 ? String(r[colCondition] || '') : '',
+      returnNotes: colReturnNotes !== -1 ? String(r[colReturnNotes] || '') : '',
+      catatan_pengembalian: colReturnNotes !== -1 ? String(r[colReturnNotes] || '') : '',
+      photoUrl: photo,
+      link_foto_drive: photo,
+      driveFileId: driveId
     });
   }
   return list;
@@ -834,7 +1510,7 @@ function parseMaintenanceSheet(sheet) {
     const notes = colNotes !== -1 ? String(r[colNotes]) : (r[5] || '');
     const technician = colTech !== -1 ? String(r[colTech]) : (r[6] || '');
     const cost = colCost !== -1 ? Number(r[colCost]) || 0 : (Number(r[7]) || 0);
-    const status = colStatus !== -1 ? String(r[colStatus]) : (String(r[8]) || 'Sedang Berjalan');
+    const status = colStatus !== -1 ? String(r[colStatus]) : (String(r[8]) || 'Belum Dikirim');
 
     list.push({
       id: id || ('MT-' + i),
@@ -848,7 +1524,103 @@ function parseMaintenanceSheet(sheet) {
       notes: notes,
       technician: technician,
       cost: cost,
-      status: status || 'Sedang Berjalan'
+      status: status || 'Belum Dikirim'
+    });
+  }
+  return list;
+}
+
+function parseUsersSheet(sheet) {
+  if (!sheet) return [];
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return [];
+
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colName = -1, colProgram = -1, colKelas = -1, colBatch = -1, colTahun = -1, colWa = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const h = headers[c];
+    if (h === 'nama' || h === 'nama_lengkap' || h.includes('nama') || h.includes('peserta')) {
+      if (colName === -1) colName = c;
+    } else if (h.includes('program') || h.includes('pelatihan') || h.includes('kejuruan') || h.includes('jurusan')) {
+      if (colProgram === -1) colProgram = c;
+    } else if (h.includes('kelas') || h.includes('tingkat') || h === 'kls') {
+      if (colKelas === -1) colKelas = c;
+    } else if (h.includes('batch') || h.includes('gelombang') || h.includes('angkatan')) {
+      if (colBatch === -1) colBatch = c;
+    } else if (h.includes('tahun') || h.includes('periode') || h.includes('year') || h === 'thn') {
+      if (colTahun === -1) colTahun = c;
+    } else if (h.includes('whatsapp') || h.includes('kontak') || h.includes('hp') || h.includes('telepon') || h.includes('phone')) {
+      if (colWa === -1) colWa = c;
+    }
+  }
+
+  const list = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rawName = colName !== -1 ? String(r[colName] || '').trim() : String(r[0] || '').trim();
+    if (!rawName) continue;
+
+    const program = colProgram !== -1 ? String(r[colProgram] || '').trim() : (r[1] ? String(r[1]).trim() : '');
+    const kelas = colKelas !== -1 ? String(r[colKelas] || '').trim() : (r[2] ? String(r[2]).trim() : '');
+    const batch = colBatch !== -1 ? String(r[colBatch] || '').trim() : (r[3] ? String(r[3]).trim() : '');
+    const tahun = colTahun !== -1 ? String(r[colTahun] || '').trim() : (r[4] ? String(r[4]).trim() : '');
+    const wa = colWa !== -1 ? String(r[colWa] || '').trim() : '';
+
+    list.push({
+      nama: rawName,
+      nama_lengkap: rawName,
+      program_pelatihan: program,
+      kejuruan: program,
+      kelas: kelas,
+      batch: batch,
+      tahun: tahun,
+      whatsapp: wa,
+      kontak: wa
+    });
+  }
+  return list;
+}
+
+function parseInstructorsSheet(sheet) {
+  if (!sheet) return [];
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return [];
+
+  const headers = rows[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
+  let colName = -1, colKejuruan = -1, colWa = -1, colNip = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const h = headers[c];
+    if (h === 'nama' || h === 'nama_lengkap' || h.includes('nama') || h.includes('instruktur')) {
+      if (colName === -1) colName = c;
+    } else if (h.includes('kejuruan') || h.includes('program') || h.includes('jurusan') || h.includes('bidang') || h.includes('pelatihan')) {
+      if (colKejuruan === -1) colKejuruan = c;
+    } else if (h.includes('whatsapp') || h.includes('kontak') || h.includes('hp') || h.includes('telepon') || h.includes('phone') || h.includes('email')) {
+      if (colWa === -1) colWa = c;
+    } else if (h.includes('nip') || h.includes('nik') || h.includes('id')) {
+      if (colNip === -1) colNip = c;
+    }
+  }
+
+  const list = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rawName = colName !== -1 ? String(r[colName] || '').trim() : String(r[0] || '').trim();
+    if (!rawName) continue;
+
+    const kejuruan = colKejuruan !== -1 ? String(r[colKejuruan] || '').trim() : (r[1] ? String(r[1]).trim() : '');
+    const wa = colWa !== -1 ? String(r[colWa] || '').trim() : (r[2] ? String(r[2]).trim() : '');
+    const nip = colNip !== -1 ? String(r[colNip] || '').trim() : '';
+
+    list.push({
+      nama: rawName,
+      nama_lengkap: rawName,
+      kejuruan: kejuruan,
+      program_pelatihan: kejuruan,
+      whatsapp: wa,
+      kontak: wa,
+      nip: nip
     });
   }
   return list;
@@ -904,6 +1676,43 @@ function updateEquipmentStock(equipSheet, equipmentIdentifier, deltaQty) {
   }
 }
 
+function updateEquipmentCondition(equipSheet, equipmentIdentifier, condition) {
+  if (!equipSheet || !equipmentIdentifier || !condition) return;
+  const rows = equipSheet.getDataRange().getValues();
+  if (rows.length <= 1) return;
+
+  const headers = rows[0].map(function(h) { return String(h).trim().toLowerCase(); });
+  let idCol = 0;
+  let nameCol = 1;
+  let condCol = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const h = headers[c];
+    if (h.includes('nomor') || h.includes('id') || h.includes('kode')) idCol = c;
+    else if (h.includes('nama') || h.includes('barang') || h.includes('equipment')) nameCol = c;
+    else if (h.includes('kondisi') || h.includes('condition')) condCol = c;
+  }
+
+  if (condCol === -1) return;
+
+  const searchKey = String(equipmentIdentifier).trim().toLowerCase().replace(/\s+/g, '');
+
+  for (let i = 1; i < rows.length; i++) {
+    const rowId = String(rows[i][idCol] || '').trim().toLowerCase().replace(/\s+/g, '');
+    const rowName = String(rows[i][nameCol] || '').trim().toLowerCase();
+
+    if (
+      rowId === searchKey || 
+      rowName === searchKey || 
+      (rowId && searchKey.indexOf(rowId) !== -1) || 
+      (rowName && searchKey.indexOf(rowName) !== -1)
+    ) {
+      equipSheet.getRange(i + 1, condCol + 1).setValue(condition);
+      break;
+    }
+  }
+}
+
 function getOrCreateFolder(folderName) {
   const folders = DriveApp.getFoldersByName(folderName);
   if (folders.hasNext()) {
@@ -919,11 +1728,34 @@ function initSheetsIfNotExist(ss) {
   }
   if (!getSheetSafe(ss, SHEET_NAMES.LOANS)) {
     const s = ss.insertSheet(SHEET_NAMES.LOANS);
-    s.appendRow(['id_peminjaman', 'timestamp', 'nama_lengkap', 'email', 'kejuruan', 'nomor_barang', 'nama_barang', 'jumlah', 'tgl_pinjam', 'tgl_kembali', 'status', 'link_foto_drive', 'file_id_drive']);
+    s.appendRow(['id_peminjaman', 'timestamp', 'nama_lengkap', 'no_whatsapp', 'kejuruan', 'nomor_barang', 'nama_barang', 'jumlah', 'tgl_pinjam', 'tgl_kembali', 'status', 'link_foto_drive', 'file_id_drive']);
   }
   if (!getSheetSafe(ss, SHEET_NAMES.MAINTENANCE)) {
     const s = ss.insertSheet(SHEET_NAMES.MAINTENANCE);
     s.appendRow(['id_pemeliharaan', 'nomor_barang', 'nama_barang', 'jumlah_rusak', 'tgl_servis', 'jenis_perawatan', 'catatan_kerusakan', 'teknisi', 'biaya', 'status']);
+  }
+  if (!getSheetSafe(ss, SHEET_NAMES.ADMIN)) {
+    const s = ss.insertSheet(SHEET_NAMES.ADMIN);
+    s.appendRow(['id_admin', 'nama_lengkap', 'email', 'password', 'role', 'status', 'terakhir_login', 'dibuat_pada']);
+    // Akun admin bawaan utama (Super Admin)
+    s.appendRow([
+      'ADM-001',
+      'Aditya Warman',
+      'adityawarman0909@gmail.com',
+      'adminbbpvp2026',
+      'Super Admin',
+      'Aktif',
+      '',
+      new Date().toISOString()
+    ]);
+  }
+  if (!getSheetSafe(ss, SHEET_NAMES.USERS)) {
+    const s = ss.insertSheet(SHEET_NAMES.USERS);
+    s.appendRow(['nama', 'program_pelatihan', 'kelas', 'batch', 'tahun']);
+  }
+  if (!getSheetSafe(ss, SHEET_NAMES.INSTRUCTORS)) {
+    const s = ss.insertSheet(SHEET_NAMES.INSTRUCTORS);
+    s.appendRow(['nama_lengkap', 'kejuruan', 'no_whatsapp', 'nip']);
   }
 }
 

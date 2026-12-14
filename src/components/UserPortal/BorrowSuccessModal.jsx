@@ -1,11 +1,50 @@
 import React, { useState } from 'react';
-import { CheckCircle2, QrCode, Mail, Printer, ExternalLink, X, Calendar, User, BookOpen, Clock, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, QrCode, Phone, Printer, X, User, ShieldCheck, FileText, AlertTriangle, MessageSquare, ExternalLink } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 
+// Helper untuk format URL foto agar selalu bisa ditampilkan
+function formatPhotoUrl(url) {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('Error')) return null;
+  if (trimmed.startsWith('data:image')) return trimmed;
+  
+  // Jika berupa link Google Drive thumbnail
+  const match = trimmed.match(/id=([a-zA-Z0-9_-]+)/) || trimmed.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (match && match[1]) {
+    return `https://drive.google.com/thumbnail?id=${match[1]}&sz=w600`;
+  }
+  
+  return trimmed;
+}
+
 export default function BorrowSuccessModal({ loanData, onClose }) {
-  const [activeTab, setActiveTab] = useState('receipt'); // 'receipt' or 'email'
+  const [activeTab, setActiveTab] = useState('receipt'); // 'receipt' or 'whatsapp'
 
   if (!loanData) return null;
+
+  // Pemetaan properti agar kompatibel dari berbagai sumber data (Form Peminjam maupun Tabel Admin)
+  const id = loanData.id || loanData.id_peminjaman || loanData.id_tiket || 'PJ-000';
+  const borrowerName = loanData.borrowerName || loanData.nama_lengkap || 'Peminjam';
+  const kejuruan = loanData.kejuruan || loanData.major || '-';
+  const whatsapp = loanData.whatsapp || loanData.no_whatsapp || loanData.email_aktif || loanData.email || '-';
+  const equipmentName = loanData.equipmentName || loanData.peralatan_dipinjam || loanData.nama_barang || '-';
+  const equipmentId = loanData.equipmentId || loanData.nomor_barang || loanData.id_peralatan || 'EQ';
+  const qty = Number(loanData.qty || loanData.jumlah || 1);
+  const borrowDate = loanData.borrowDate || loanData.tgl_pinjam || loanData.tanggal_peminjaman || '-';
+  const returnDate = loanData.returnDate || loanData.tgl_kembali || loanData.tanggal_pengembalian || '-';
+  const timestamp = loanData.timestamp || new Date().toLocaleString('id-ID');
+  
+  // Menangkap catatan dari berbagai macam kemungkinan nama key properti
+  const borrowNotes = loanData.borrowNotes || loanData.catatan || loanData.catatan_peminjaman || loanData.notes || '';
+  
+  const driveFileId = loanData.driveFileId || loanData.link_foto_drive || 'Drive-Uploaded-OK';
+
+  const rawPhoto = loanData.photoUrl || loanData.link_foto_drive || loanData.foto || null;
+  const photoUrl = formatPhotoUrl(rawPhoto);
+
+  // Sanitasi nomor WA untuk link wa.me
+  const cleanWaNumber = String(whatsapp).replace(/\D/g, '');
 
   const handlePrint = () => {
     window.print();
@@ -13,24 +52,80 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
-      <div className="bg-white rounded-3xl max-w-xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200">
+      <div className="bg-white rounded-3xl max-w-xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 animate-modal-pop relative">
         
         {/* Header Modal */}
-        <div className="bg-gradient-to-r from-emerald-600 to-teal-700 p-6 text-white text-center relative rounded-t-3xl">
+        <div className="bg-gradient-to-r from-emerald-600 to-teal-700 p-6 text-white text-center relative rounded-t-3xl overflow-hidden">
+          
+          {/* Partikel Confetti Halus (Efek Keberhasilan) */}
+          {[
+            { tx: '-42px', ty: '-38px', rot: '45deg', bg: 'bg-emerald-300', size: 'w-2 h-2 rounded-full' },
+            { tx: '40px', ty: '-35px', rot: '-60deg', bg: 'bg-teal-200', size: 'w-2.5 h-1.5 rounded-sm' },
+            { tx: '-50px', ty: '12px', rot: '90deg', bg: 'bg-amber-300', size: 'w-2 h-2 rounded-full' },
+            { tx: '52px', ty: '10px', rot: '-45deg', bg: 'bg-cyan-300', size: 'w-2 h-2 rounded-sm' },
+            { tx: '-24px', ty: '-52px', rot: '120deg', bg: 'bg-lime-300', size: 'w-1.5 h-3 rounded-full' },
+            { tx: '28px', ty: '-50px', rot: '-90deg', bg: 'bg-yellow-300', size: 'w-2 h-2 rounded-full' },
+            { tx: '0px', ty: '-55px', rot: '30deg', bg: 'bg-emerald-200', size: 'w-2 h-2 rounded-sm' }
+          ].map((c, i) => (
+            <span
+              key={i}
+              className={`absolute top-1/4 left-1/2 pointer-events-none animate-confetti ${c.bg} ${c.size}`}
+              style={{
+                '--tx': c.tx,
+                '--ty': c.ty,
+                '--rot': c.rot,
+                animationDelay: `${i * 45}ms`
+              }}
+            />
+          ))}
+
           <button
             onClick={onClose}
-            className="absolute top-4 right-4 p-1.5 rounded-full bg-white/20 hover:bg-white/30 text-white transition"
+            className="absolute top-4 right-4 p-1.5 rounded-full bg-white/20 hover:bg-white/30 text-white transition cursor-pointer active:scale-90"
           >
             <X className="w-5 h-5" />
           </button>
-          <div className="w-14 h-14 bg-white/20 rounded-full flex items-center justify-center mx-auto mb-3 backdrop-blur-xs ring-4 ring-white/30">
-            <CheckCircle2 className="w-8 h-8 text-white" />
+
+          {/* Animated SVG Checkmark */}
+          <div className="relative w-16 h-16 mx-auto mb-3 flex items-center justify-center">
+            <div className="absolute inset-0 bg-white/20 rounded-full animate-ping opacity-25 pointer-events-none" />
+            <div className="w-16 h-16 bg-white/20 backdrop-blur-xs rounded-full p-2.5 ring-4 ring-white/30 flex items-center justify-center relative z-10 shadow-lg">
+              <svg className="w-full h-full" viewBox="0 0 52 52">
+                <circle
+                  cx="26"
+                  cy="26"
+                  r="23"
+                  fill="none"
+                  stroke="white"
+                  strokeWidth="3.5"
+                  style={{
+                    strokeDasharray: 166,
+                    strokeDashoffset: 166,
+                    animation: 'checkStrokeAnim 0.45s ease-out forwards'
+                  }}
+                />
+                <path
+                  fill="none"
+                  stroke="white"
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M14 27l8 8 16-16"
+                  style={{
+                    strokeDasharray: 48,
+                    strokeDashoffset: 48,
+                    animation: 'checkTickAnim 0.3s ease-out 0.35s forwards'
+                  }}
+                />
+              </svg>
+            </div>
           </div>
+
           <h3 className="text-xl sm:text-2xl font-black">
-            Peminjaman Berhasil Diajukan!
+            Surat & Bukti Peminjaman Alat
           </h3>
           <p className="text-emerald-100 text-xs sm:text-sm mt-1 max-w-md mx-auto">
-            Data tersimpan di <b>Google Sheets</b>, foto wajah di <b>Google Drive</b>, dan notifikasi konfirmasi dikirim ke <b>Gmail</b> Anda.
+            Data tersimpan di <b>Google Sheets</b>, foto wajah di <b>Google Drive</b>, dan notifikasi konfirmasi dikirim via <b>WhatsApp</b>.
           </p>
 
           {/* Sub Navigation */}
@@ -46,14 +141,14 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
               <QrCode className="w-3.5 h-3.5" /> Bukti Peminjaman (QR)
             </button>
             <button
-              onClick={() => setActiveTab('email')}
+              onClick={() => setActiveTab('whatsapp')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
-                activeTab === 'email'
+                activeTab === 'whatsapp'
                   ? 'bg-white text-emerald-800 shadow'
                   : 'bg-emerald-800/60 text-white hover:bg-emerald-800/80'
               }`}
             >
-              <Mail className="w-3.5 h-3.5" /> Pratinjau Email Notifikasi Gmail
+              <MessageSquare className="w-3.5 h-3.5" /> Pratinjau Pesan WhatsApp
             </button>
           </div>
         </div>
@@ -71,17 +166,17 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
                     ID Transaksi
                   </span>
                   <p className="font-mono text-lg font-bold text-blue-700">
-                    {loanData.id}
+                    {id}
                   </p>
                   <p className="text-[11px] text-slate-500">
-                    Waktu: {loanData.timestamp}
+                    Waktu: {timestamp}
                   </p>
                 </div>
 
                 {/* QR Code */}
                 <div className="p-2 bg-white rounded-xl border border-slate-200 shadow-xs flex flex-col items-center">
                   <QRCodeSVG
-                    value={`ID:${loanData.id}|NAMA:${loanData.borrowerName}|BARANG:${loanData.equipmentId}|KEMBALI:${loanData.returnDate}`}
+                    value={`ID:${id}|NAMA:${borrowerName}|BARANG:${equipmentId}|KEMBALI:${returnDate}`}
                     size={80}
                   />
                   <span className="text-[9px] font-mono text-slate-400 mt-1">Scan Verifikasi</span>
@@ -92,43 +187,60 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 py-4 text-xs">
                 <div>
                   <span className="text-slate-400 block font-medium">Nama Peminjam:</span>
-                  <span className="font-extrabold text-slate-900">{loanData.borrowerName}</span>
+                  <span className="font-extrabold text-slate-900">{borrowerName}</span>
                 </div>
 
                 <div>
                   <span className="text-slate-400 block font-medium">Kejuruan:</span>
-                  <span className="font-bold text-slate-800">{loanData.kejuruan}</span>
+                  <span className="font-bold text-slate-800">{kejuruan}</span>
                 </div>
 
                 <div>
-                  <span className="text-slate-400 block font-medium">Email Peminjam:</span>
-                  <span className="font-bold text-slate-800">{loanData.email}</span>
-                </div>
-
-                <div>
-                  <span className="text-slate-400 block font-medium">Barang Dipinjam:</span>
-                  <span className="font-bold text-blue-800">
-                    [{loanData.equipmentId}] {loanData.equipmentName} ({loanData.qty} unit)
+                  <span className="text-slate-400 block font-medium">Nomor WhatsApp Peminjam:</span>
+                  <span className="font-bold text-emerald-700 flex items-center gap-1">
+                    <Phone className="w-3 h-3" /> {whatsapp}
                   </span>
                 </div>
 
                 <div>
+                  <span className="text-slate-400 block font-medium">Barang Dipinjam:</span>
+                  <span className="font-bold text-blue-800 block">
+                    [{equipmentId}] {equipmentName} ({qty} unit)
+                  </span>
+                  {(loanData.condition || loanData.kondisi_barang) && (
+                    <span className="inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 border border-blue-200">
+                      Kondisi: {loanData.condition || loanData.kondisi_barang}
+                    </span>
+                  )}
+                </div>
+
+                <div>
                   <span className="text-slate-400 block font-medium">Tgl Peminjaman:</span>
-                  <span className="font-bold text-slate-800">{loanData.borrowDate}</span>
+                  <span className="font-bold text-slate-800">{borrowDate}</span>
                 </div>
 
                 <div>
                   <span className="text-slate-400 block font-medium">Tgl Batas Kembali:</span>
-                  <span className="font-bold text-red-600">{loanData.returnDate}</span>
+                  <span className="font-bold text-red-600">{returnDate}</span>
                 </div>
               </div>
+
+              {/* Rincian Catatan Keperluan Peminjaman (Jika Ada) */}
+              {borrowNotes && (
+                <div className="mb-3 p-3 bg-blue-50/70 border border-blue-200/80 rounded-xl text-xs">
+                  <span className="text-[11px] font-bold text-blue-900 flex items-center gap-1 mb-0.5">
+                    <FileText className="w-3.5 h-3.5 text-blue-600" /> Catatan / Keperluan Peminjaman:
+                  </span>
+                  <p className="text-slate-700 italic">"{borrowNotes}"</p>
+                </div>
+              )}
 
               {/* Foto Wajah & Status Drive */}
               <div className="mt-2 pt-3 border-t border-slate-200 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  {loanData.photoUrl ? (
+                  {photoUrl ? (
                     <img
-                      src={loanData.photoUrl}
+                      src={photoUrl}
                       alt="Foto Peminjam"
                       className="w-12 h-12 rounded-xl object-cover border border-emerald-400 shadow-xs"
                     />
@@ -142,7 +254,7 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
                       <ShieldCheck className="w-3.5 h-3.5" /> Foto Wajah Terverifikasi
                     </span>
                     <span className="text-[10px] text-slate-500 font-mono">
-                      Google Drive: {loanData.driveFileId || 'Drive-Uploaded-OK'}
+                      Google Drive: {driveFileId}
                     </span>
                   </div>
                 </div>
@@ -181,68 +293,65 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
           </div>
         )}
 
-        {/* Tab 2: Simulasi Notifikasi Masuk ke Gmail */}
-        {activeTab === 'email' && (
+        {/* Tab 2: Simulasi Notifikasi Masuk ke WhatsApp */}
+        {activeTab === 'whatsapp' && (
           <div className="p-6 space-y-4">
-            <div className="bg-slate-100 p-2.5 rounded-xl text-xs text-slate-600 flex items-center gap-2">
-              <Mail className="w-4 h-4 text-red-500 shrink-0" />
-              <span>
-                Pratinjau otomatis format email yang diterima di kotak masuk <b>{loanData.email}</b>
-              </span>
+            <div className="bg-emerald-50 p-2.5 rounded-xl text-xs text-emerald-800 flex items-center justify-between border border-emerald-200">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  Notifikasi otomatis dikirim ke nomor <b>+{whatsapp}</b>
+                </span>
+              </div>
+              {cleanWaNumber && (
+                <a
+                  href={`https://wa.me/${cleanWaNumber}?text=Halo%20${encodeURIComponent(borrowerName)},%20berikut%20bukti%20peminjaman%20alat%20ID:%20${id}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg transition"
+                >
+                  <ExternalLink className="w-3 h-3" /> Buka WA
+                </a>
+              )}
             </div>
 
-            {/* Mock Gmail Client Frame */}
-            <div className="border border-slate-300 rounded-2xl overflow-hidden shadow-sm">
-              <div className="bg-slate-100 border-b border-slate-200 p-3 flex items-center justify-between text-xs text-slate-600">
-                <div className="flex items-center gap-2">
-                  <div className="w-2.5 h-2.5 rounded-full bg-red-400" />
-                  <div className="w-2.5 h-2.5 rounded-full bg-yellow-400" />
-                  <div className="w-2.5 h-2.5 rounded-full bg-green-400" />
-                  <span className="font-semibold text-slate-700 ml-1">Gmail — Kotak Masuk (1)</span>
+            {/* Mock WhatsApp Client Frame */}
+            <div className="border border-slate-300 rounded-2xl overflow-hidden shadow-sm bg-[#efeae2]">
+              <div className="bg-[#075e54] text-white p-3 flex items-center gap-3 text-xs">
+                <div className="w-8 h-8 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center font-bold">
+                  BBPVP
                 </div>
-                <span className="text-[11px] text-slate-500">Baru saja</span>
+                <div>
+                  <p className="font-bold text-sm leading-tight">BBPVP Bandung Inventaris</p>
+                  <p className="text-[10px] text-emerald-200">Akun Resmi Layanan Peralatan</p>
+                </div>
               </div>
 
-              <div className="p-5 bg-white text-xs space-y-4">
-                <div className="border-b border-slate-100 pb-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-900 text-sm">
-                      Pemberitahuan Peminjaman Alat #{loanData.id}
-                    </span>
-                    <span className="bg-red-100 text-red-700 font-bold px-1.5 py-0.5 rounded text-[10px]">
-                      Kotak Masuk
-                    </span>
-                  </div>
-                  <p className="text-slate-500 text-[11px] mt-0.5">
-                    Dari: <b>BBPVP BANDUNG &lt;admin.peralatan@bbpvpbandung.kemnaker.go.id&gt;</b>
-                  </p>
-                  <p className="text-slate-500 text-[11px]">
-                    Kepada: <b>{loanData.borrowerName} &lt;{loanData.email}&gt;</b>
-                  </p>
-                </div>
-
-                {/* Body Email */}
-                <div className="space-y-3 text-slate-700 leading-relaxed">
-                  <p>Halo <b>{loanData.borrowerName}</b>,</p>
+              {/* Chat Bubble Container */}
+              <div className="p-4 space-y-3 text-xs">
+                <div className="bg-white p-3.5 rounded-2xl rounded-tl-none shadow-xs max-w-[90%] text-slate-800 leading-relaxed space-y-2 border border-slate-200/60">
+                  <p>Halo *{borrowerName}*,</p>
                   <p>
-                    Permohonan peminjaman peralatan Anda telah <b>BERHASIL DICATAT</b> pada sistem inventaris peralatan.
+                    Permohonan peminjaman peralatan Anda telah *BERHASIL DICATAT* di sistem inventaris peralatan BBPVP Bandung.
                   </p>
 
-                  <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-1.5">
-                    <p><b>Nomor Tiket:</b> {loanData.id}</p>
-                    <p><b>Kejuruan:</b> {loanData.kejuruan}</p>
-                    <p><b>Barang Dipinjam:</b> {loanData.equipmentName} ({loanData.equipmentId})</p>
-                    <p><b>Jumlah:</b> {loanData.qty} unit</p>
-                    <p><b>Tanggal Pinjam:</b> {loanData.borrowDate}</p>
-                    <p className="text-red-600 font-bold">
-                      <b>Batas Waktu Pengembalian:</b> {loanData.returnDate}
-                    </p>
-                    <p><b>Foto Wajah Verifikasi:</b> Tersimpan di Google Drive Pengelola</p>
+                  <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-[11px] space-y-1 font-mono">
+                    <p>📌 *ID Tiket:* {id}</p>
+                    <p>🎓 *Kejuruan:* {kejuruan}</p>
+                    <p>🛠️ *Barang:* {equipmentName} ({equipmentId})</p>
+                    <p>📦 *Jumlah:* {qty} unit</p>
+                    <p>📅 *Tgl Pinjam:* {borrowDate}</p>
+                    <p className="text-red-600 font-bold">⏰ *Batas Kembali:* {returnDate}</p>
+                    {borrowNotes && <p>📝 *Catatan:* {borrowNotes}</p>}
+                    <p>🖼️ *Foto Wajah:* Terverifikasi</p>
                   </div>
 
                   <p className="text-[11px] text-slate-500 italic">
-                    Harap kembalikan peralatan tepat waktu dan dalam keadaan bersih serta berfungsi dengan baik.
+                    Harap tunjukkan bukti ini atau scan QR Code saat mengambil/pengembalian barang.
                   </p>
+                  <div className="text-[9px] text-slate-400 text-right">
+                    {timestamp.split(',')[1] || 'Baru saja'} ✓✓
+                  </div>
                 </div>
               </div>
             </div>
@@ -250,9 +359,9 @@ export default function BorrowSuccessModal({ loanData, onClose }) {
             <div className="pt-2">
               <button
                 onClick={onClose}
-                className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl transition"
+                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition shadow-md shadow-emerald-600/20"
               >
-                Tutup & Kembali ke Form
+                Tutup & Kembali
               </button>
             </div>
           </div>
